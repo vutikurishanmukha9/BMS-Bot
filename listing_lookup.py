@@ -1,16 +1,20 @@
 import re
 from dataclasses import dataclass
+from datetime import date
 from difflib import SequenceMatcher
 from functools import lru_cache
 from html.parser import HTMLParser
-from urllib.parse import parse_qs, quote, urljoin, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
 
 from bookmyshow import SEATS_SITE, PublishedData, bookmyshow_city_matches, cinema_link
-from ticket_sources import DISTRICT_SITE, ListingData, SourceError, district_movie_link, json_field, match_key, official_link, read_url
+from ticket_sources import (DISTRICT_MOVIE, DISTRICT_SITE, DISTRICT_VARIANT, ListingData, SourceError,
+                            city_slug, district_movie_link, district_page_data, json_field, match_key,
+                            official_link, read_url, same_region)
 
 
 BOOKMYSHOW_SHOW = re.compile(
-    r'/movies/[a-z0-9-]+/seat-layout/ET[0-9]+/([a-z0-9]+)/[0-9]+/[0-9]{8}/?', re.I | re.ASCII,
+    r'/movies/(?P<city>[a-z0-9-]+)/seat-layout/(?P<movie>ET[0-9]+)/(?P<cinema>[a-z0-9]+)/'
+    r'(?P<session>[0-9]+)/(?P<day>[0-9]{8})/?', re.I | re.ASCII,
 )
 BOOKMYSHOW_CINEMA = re.compile(r'/cinemas/[^/]+/[^/]+/buytickets/([a-z0-9]+)(?:/[0-9]{8})?/?', re.I | re.ASCII)
 SEATS_SHOW = re.compile(r'/([a-z0-9-]+)/show/([a-z0-9]+)/[0-9]+/?', re.I | re.ASCII)
@@ -26,6 +30,7 @@ class Listing:
     name: str
     url: str
     city: str
+    movies: tuple[str, ...] = ()
 
 
 class PageLinks(HTMLParser):
@@ -90,6 +95,50 @@ def district_listings(html, city):
     return tuple(listings.values())
 
 
+def district_theatre_listings(html, city):
+    page = ListingData()
+    page.feed(html)
+    data = district_page_data(page)
+    published_city = data.get('cityName')
+    if not isinstance(published_city, str) or not same_region('district', city, published_city):
+        return ()
+    rails = json_field(data, 'serverState', 'EDSResponse', 'rails')
+    theatres = {}
+    for rail in rails if isinstance(rails, list) else ():
+        if json_field(rail, 'snippet_type') not in ('rail_type_theatre_listing_v2', 'rail_type_cinema_listing_v1'):
+            continue
+        items = json_field(rail, 'items')
+        for entry in items if isinstance(items, list) else ():
+            if json_field(entry, 'entity_type') != 'cinema':
+                continue
+            cinema = json_field(entry, 'ItemDetails', 'CinemaData')
+            name, code = json_field(cinema, 'cinema_name'), str(json_field(cinema, 'cinema_id'))
+            if not isinstance(name, str) or not name.strip() or not re.fullmatch(r'[0-9]+', code, re.ASCII):
+                continue
+            children = json_field(entry, 'children')
+            movies = set(theatres[code].movies) if code in theatres else set()
+            for item in children if isinstance(children, list) else ():
+                title = json_field(item, 'ItemDetails', 'MovieData', 'name')
+                if isinstance(title, str) and title.strip():
+                    movies.add(title.strip())
+            theatres[code] = Listing(code, name.strip(), '', city, tuple(sorted(movies)))
+    return tuple(theatres.values())
+
+
+@lru_cache(maxsize=32)
+def district_theatre_directory(city, _period):
+    if not city:
+        return ()
+    url = f'{DISTRICT_SITE}/movies/cinemas-in-{quote(city, safe="")}'
+    try:
+        html = read_url(url, 'text/html').decode('utf-8', errors='replace')
+    except SourceError as error:
+        if error.status == 404 and not error.retry_after:
+            return ()
+        raise
+    return district_theatre_listings(html, city)
+
+
 @lru_cache(maxsize=32)
 def listing_directory(platform, city, _period):
     if not city:
@@ -119,7 +168,10 @@ def show_link_code(platform, city, url):
         if cinema:
             return cinema[2].lower()
         if official_link('bms', url):
-            match = BOOKMYSHOW_SHOW.fullmatch(parts.path) or BOOKMYSHOW_CINEMA.fullmatch(parts.path)
+            show = BOOKMYSHOW_SHOW.fullmatch(parts.path)
+            if show:
+                return show['cinema'].lower()
+            match = BOOKMYSHOW_CINEMA.fullmatch(parts.path)
             return match[1].lower() if match else ''
         if parts.scheme == 'https' and parts.netloc == 'seats.movie':
             match = SEATS_SHOW.fullmatch(parts.path)
@@ -133,6 +185,46 @@ def show_link_code(platform, city, url):
             if re.fullmatch(r'[0-9]+', movie_id):
                 return f'mv{movie_id}'
     return ''
+
+
+def start_link_answers(url):
+    if not (official_link('bms', url) or official_link('district', url)):
+        return None
+    parts = urlsplit(url)
+    if official_link('bms', url):
+        match = BOOKMYSHOW_SHOW.fullmatch(parts.path)
+        if not match:
+            return None
+        day = match['day']
+        try:
+            day = date(int(day[:4]), int(day[4:6]), int(day[6:])).isoformat()
+        except ValueError:
+            return None
+        answers = {'platform': 'bms', 'date': day, 'movie_ids': [match['movie'].upper()],
+                   'cinema_id': match['cinema'].upper(), 'session_id': match['session'],
+                   'source_link': 'https://in.bookmyshow.com' + parts.path.rstrip('/')}
+        city = city_slug('bms', match['city'])
+        if len(city) > 3:
+            answers['city'] = city.replace('-', ' ').title()
+        return answers
+
+    movie = DISTRICT_MOVIE.fullmatch(parts.path)
+    if movie:
+        return {'platform': 'district', 'city': movie[1].replace('-', ' ').title(), 'movie_ids': [f'mv{movie[2]}'],
+                'source_link': DISTRICT_SITE + parts.path.rstrip('/')}
+    if not parts.path.startswith('/movies/seat-layout/'):
+        return None
+    variant = parts.path.rstrip('/').rsplit('/', 1)[-1]
+    query = parse_qs(parts.query)
+    session, movie_id = (query.get(field, [''])[0] for field in ('encsessionid', 'contentid'))
+    if not (DISTRICT_VARIANT.fullmatch(variant) and re.fullmatch(r'[A-Za-z0-9-]{1,120}', session)
+            and re.fullmatch(r'[0-9]{1,18}', movie_id)):
+        return None
+    booking_query = {'encsessionid': session, 'type': 'MOVIES', 'contentid': movie_id, 'fromsessions': 'true'}
+    if query.get('freeseating', [''])[0] in ('true', 'false'):
+        booking_query['freeseating'] = query['freeseating'][0]
+    return {'platform': 'district', 'movie_ids': [f'mv{movie_id}'], 'session_id': session,
+            'source_link': f'{DISTRICT_SITE}/movies/seat-layout/{variant}?{urlencode(booking_query)}'}
 
 
 def match_listings(listings, name, *, platform=None):

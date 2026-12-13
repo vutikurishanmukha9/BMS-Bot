@@ -2,7 +2,7 @@ import re
 from datetime import date, datetime, timedelta
 
 from bookmyshow import cinema_link
-from ticket_sources import IST, PLATFORMS, Selection, district_movie_link, official_link
+from ticket_sources import IST, PLATFORMS, Selection, district_movie_link, match_key, official_link
 
 
 WATCH_FIELDS = ('platform', 'movie', 'city', 'theatre', 'date', 'url', 'time', 'row', 'count')
@@ -19,8 +19,16 @@ WATCH_CHOICES = {
     'format': (('Any format', 'any'), ('2D', '2d'), ('3D', '3d'), ('IMAX', 'imax'), ('IMAX 3D', 'imax-3d'),
                ('4DX', '4dx'), ('Dolby Cinema', 'dolby-cinema')),
     'adjacent': (('Seats together', 'together'), ('Any seats in the row', 'separate')),
+    'seat_category': (('Any category', 'any'),),
+    'screen': (('All matching screens', 'any'),),
+    'alert_mode': (('Booking opens', 'booking'), ('My seats are available', 'seats'), ('Both', 'both')),
+    'max_seat_price': (('No price ceiling', 'off'),),
 }
-WATCH_PREFERENCES = (('Language', 'language'), ('Format', 'format'), ('Adjacent seats', 'adjacent'))
+WATCH_PREFERENCES = (('Language', 'language'), ('Format', 'format'), ('Adjacent seats', 'adjacent'),
+                     ('Nearby rows', 'nearby_rows'), ('Seat category', 'seat_category'), ('Screen', 'screen'),
+                     ('Alert types', 'alert_mode'), ('Price ceiling', 'max_seat_price'))
+WATCH_SEAT_EDITS = (('Seat category', 'seat_category'), ('Seat row', 'row'), ('Seat count', 'count'),
+                    ('Price ceiling', 'max_seat_price')) + WATCH_PREFERENCES[2:4]
 WATCH_EDITS = (('Movie', 'movie'), ('City', 'city'), ('Theatre', 'theatre'), ('Booking region', 'booking_region'),
                ('Date', 'date'), ('Showtime', 'time'), ('Seat row', 'row'), ('Seat count', 'count')) + WATCH_PREFERENCES
 
@@ -33,8 +41,27 @@ def watch_choices(field, answers, feeds):
     return WATCH_CHOICES.get(field, ())
 
 
+def watch_fields(answers):
+    if answers.get('source_link'):
+        return ('platform', 'city', 'date', 'url', 'movie', 'theatre', 'time', 'row', 'count')
+    return WATCH_FIELDS
+
+
 def next_watch_field(answers):
-    return next((field for field in WATCH_FIELDS if field not in answers), 'review')
+    return next((field for field in watch_fields(answers) if field not in answers), 'review')
+
+
+def nearby_row_labels(value):
+    if value.casefold() in ('off', 'none', 'no'):
+        return ()
+    span = re.fullmatch(r'([A-Z])-([A-Z])', value.upper())
+    if span:
+        rows = tuple(chr(index) for index in range(ord(span[1]), ord(span[2]) + 1))
+    else:
+        rows = tuple(dict.fromkeys(label.strip().upper() for label in value.split(',')))
+    if not 1 <= len(rows) <= 12 or any(not re.fullmatch(r'[A-Z0-9-]{1,16}', row) for row in rows):
+        raise ValueError('Enter up to 12 row labels such as H, I, K, or a range like H-K. Send Off to disable.')
+    return rows
 
 
 def parse_answer(field, value, answers, today):
@@ -95,6 +122,34 @@ def parse_answer(field, value, answers, today):
         if value.casefold() in ('separate', 'no', 'any', 'any seats'):
             return False
         raise ValueError('Choose Seats together or Any seats in the row.')
+    if field == 'nearby_rows':
+        return list(nearby_row_labels(value))
+    if field == 'seat_category':
+        if value.casefold() in ('any', 'any category', '*'):
+            return ''
+        if len(value) > 100 or '\n' in value or '\r' in value or not match_key(value):
+            raise ValueError('Enter the category name from the seat map, up to 100 characters.')
+        return value
+
+    if field == 'screen':
+        if value.casefold() in ('any', 'all', 'any screen', 'all matching screens', '*'):
+            return ''
+        if not value or len(value) > 100 or '\n' in value or '\r' in value or not match_key(value):
+            raise ValueError('Enter the screen name as it appears on the listing.')
+        return value
+    if field == 'alert_mode':
+        choices = {'booking': 'booking', 'booking opens': 'booking', 'seats': 'seats',
+                   'my seats are available': 'seats', 'both': 'both'}
+        if value.casefold() not in choices:
+            raise ValueError('Choose Booking opens, My seats are available, or Both.')
+        return choices[value.casefold()]
+    if field == 'max_seat_price':
+        if value.casefold() in ('off', 'none', 'no price ceiling'):
+            return None
+        amount = value.removeprefix('₹').strip()
+        if not re.fullmatch(r'[0-9]{1,7}', amount) or not 1 <= int(amount) <= 1_000_000:
+            raise ValueError('Enter a whole rupee amount per seat, or choose No price ceiling.')
+        return int(amount)
 
     platform = answers['platform']
     if value and not official_link(platform, value):

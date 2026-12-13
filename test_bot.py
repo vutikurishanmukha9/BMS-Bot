@@ -7,15 +7,16 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from bookmyshow import PublicSnapshots, bookmyshow_showtimes, check_bookmyshow, row_inventory
+from bookmyshow import (PublicSnapshots, bookmyshow_showtime_options, bookmyshow_showtimes, categorized_row_inventory, check_bookmyshow, nearby_seats,
+                        row_inventory)
 from bot import (
     Monitor, Telegram, TelegramError, clear_chat_messages, database, handle_command, handle_manage_callback,
     handle_update, handle_watch_callback, initialize, parse_watch, remember_chat_message, save_result,
 )
-from listing_lookup import Listing, listing_directory
+from listing_lookup import Listing, district_theatre_listings, listing_directory
 from telegram_views import ListingRequest, availability_message, watch_question
 from ticket_sources import (
-    IST, Availability, DistrictPages, Selection, ShowAvailability, SourceError, check_district, check_feed, city_slug,
+    IST, Availability, DistrictPages, SeatGroup, Selection, ShowAvailability, ShowtimeOptions, ShowtimeSlot, SourceError, check_district, check_feed, city_slug,
     district_availability, district_showtimes, match_key,
 )
 
@@ -48,7 +49,7 @@ def district_page(*, active, sessions, city='hyderabad', schema=()):
             f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(page)}</script>').encode()
 
 
-def seats_page(key, data, city='hyderabad'):
+def seats_page(key, data, city='hyderabad', date_code='20261217'):
     records = []
 
     def encode(value):
@@ -61,12 +62,72 @@ def seats_page(key, data, city='hyderabad'):
         records[index] = value
         return index
 
-    meta = {'sources': {'bookmyshow': 'ok'}, 'city': city, 'date': '20261217', 'fetched_at': NOW.isoformat()}
+    meta = {'sources': {'bookmyshow': 'ok'}, 'city': city, 'date': date_code, 'fetched_at': NOW.isoformat()}
     encode({'data': {key: {'meta': meta, 'data': data}}})
     return f'<script id="__NUXT_DATA__" type="application/json">{json.dumps(records)}</script>'.encode()
 
 
 class SourceTests(unittest.TestCase):
+    def test_district_theatre_directory_keeps_city_scoped_cinemas_and_movie_names(self):
+        cinema = {'entity_type': 'cinema', 'ItemDetails': {'CinemaData': {'cinema_id': 42, 'cinema_name': 'Example Cinema'}},
+                  'children': [{'ItemDetails': {'MovieData': {'name': 'Example'}}}]}
+        rail = {'snippet_type': 'rail_type_theatre_listing_v2', 'items': [cinema, dict(cinema, entity_type='movie')]}
+        page = {'cityName': 'guwahati', 'serverState': {'EDSResponse': {'rails': [rail, rail]}}}
+        data = {'props': {'pageProps': {'data': page}}}
+        html = f'<script id="__NEXT_DATA__" type="application/json">{json.dumps(data)}</script>'
+        self.assertEqual(district_theatre_listings(html, 'guwahati'),
+                         (Listing('42', 'Example Cinema', '', 'guwahati', ('Example',)),))
+        self.assertEqual(district_theatre_listings(html, 'vizag'), ())
+
+    def test_screen_metadata_distinguishes_simultaneous_bookmyshow_sessions(self):
+        selection = replace(SELECTION, platform='bms', city='Vizag', time='*',
+                            url='https://seats.movie/vizag/cinemas/example-cinema-exam')
+        event = {'title': selection.movie, 'variants': [
+            {'event_code': 'ET101', 'language': 'English', 'dimension': '3D', 'shows': [
+                {'session_id': '401', 'screen_name': 'Jagadamba', 'show_datetime': f'{DATE}T08:00:00+05:30',
+                 'availability': 'available', 'free_seating': True}]},
+            {'event_code': 'ET102', 'language': 'Telugu', 'dimension': '2D', 'shows': [
+                {'session_id': '402', 'screen_name': 'Ramadevi 4K', 'show_datetime': f'{DATE}T08:00:00+05:30',
+                 'availability': 'available', 'free_seating': True}]}]}
+        listing = {'venue': {'venue_code': 'EXAM', 'name': selection.theatre, 'source': 'bookmyshow'},
+                   'date_code': '20261217', 'events': [event]}
+        key = '/api/venues/EXAM/showtimes?city=vizag&date=20261217'
+        with patch('bookmyshow.read_url', return_value=seats_page(key, listing, 'vizag-visakhapatnam')):
+            options = bookmyshow_showtime_options(selection, NOW)
+            self.assertEqual(options.times, ('08:00',))
+            self.assertEqual([(item.screen, item.language) for item in options.sessions],
+                             [('Jagadamba', 'English'), ('Ramadevi 4K', 'Telugu')])
+            result, _ = check_bookmyshow(replace(selection, screen='RAMADEVI 4K'), NOW, 0)
+            self.assertEqual((result.screen, result.language, tuple(show.key for show in result.shows)),
+                             ('Ramadevi 4K', 'Telugu', ('ET102:402',)))
+            missing, _ = check_bookmyshow(replace(selection, screen='Different screen'), NOW, 0)
+            self.assertEqual(missing.booking, 'unconfirmed')
+
+    def test_price_ceiling_cannot_join_seats_across_an_expensive_middle_seat(self):
+        area = {'area_id': 'A', 'name': 'Balcony'}
+        seats = [dict(label=f'J{i}', column=i, area_id='A', sellable=True, status='available', price=price)
+                 for i, price in enumerate((150, 280, 150), 1)]
+        layout = {'areas': [area], 'rows': [{'label': 'J', 'seats': seats}]}
+        scope = replace(SELECTION, seat_category='Balcony', adjacent=True, max_seat_price=200)
+        self.assertEqual(categorized_row_inventory(layout, scope)[0], 'unavailable')
+        seats[1]['price'] = None
+        self.assertEqual(categorized_row_inventory(layout, scope)[0], 'unknown')
+        seats[1]['price'] = 199
+        self.assertEqual(categorized_row_inventory(layout, scope)[0], 'available')
+
+        response = {'booking': 'open', 'show_time': '19:30', 'screen': 'Ramadevi 4K', 'seat_category': 'Balcony',
+                    'available_seats': ['J1', 'J2', 'J3'], 'adjacent_groups': [['J1', 'J2', 'J3']],
+                    'seat_prices': {'J1': 150, 'J2': 280, 'J3': 150}, 'seat_rows': ['J', 'K']}
+        scope = replace(scope, screen='Ramadevi 4K')
+        with patch('ticket_sources.read_url', return_value=json.dumps(response)) as read:
+            result = check_feed(scope, 'https://example.com/check', '', NOW, include_rows=True)
+            self.assertEqual((result.row, result.seat_rows), ('unavailable', ('J', 'K')))
+            self.assertIn('max_seat_price=200', read.call_args.args[0])
+            read.return_value = json.dumps(response | {'seat_prices': {'J1': 150, 'J3': 150}})
+            self.assertEqual(check_feed(scope, 'https://example.com/check', '', NOW).row, 'unknown')
+            read.return_value = json.dumps(response | {'screen': 'Jagadamba'})
+            self.assertEqual(check_feed(scope, 'https://example.com/check', '', NOW).booking, 'unknown')
+
     def test_native_names_keep_vowel_signs_and_can_be_used_for_directory_lookup(self):
         self.assertNotEqual(match_key('কাল'), match_key('কুল'))
         locality = city_slug('district', 'ରେମୁଣା')
@@ -76,6 +137,87 @@ class SourceTests(unittest.TestCase):
         url, content_type = read.call_args.args
         self.assertIn('/movies/%E0%AC', url)
         self.assertEqual(content_type, 'text/html')
+
+    def test_nearby_seats_rank_contiguous_groups_without_crossing_aisles_or_areas(self):
+        def row(label, columns, price):
+            return {'label': label, 'seats': [dict(label=f'{label}{column}', column=column, area_id=area,
+                                                    is_aisle=aisle, status='available', sellable=True, price=price)
+                                            for column, area, aisle in columns]}
+
+        sections = [(1, 'left', False), (2, 'left', False), (3, 'left', True),
+                    (4, 'right', False), (5, 'right', False), (6, 'separate', False)]
+        rows = [row('H', sections, 200), row('I', sections, 100), row('J', [], 0), row('K', sections, 80)]
+        selection = replace(SELECTION, nearby_rows=('H', 'I', 'K'))
+        groups, checked = nearby_seats(rows, selection)
+        self.assertTrue(checked)
+        self.assertEqual(groups, (SeatGroup('K', ('K4', 'K5'), 160), SeatGroup('I', ('I4', 'I5'), 200),
+                                  SeatGroup('K', ('K1', 'K2'), 160)))
+        self.assertTrue(all('6' not in seat and '3' not in seat for group in groups for seat in group.seats))
+
+    def test_category_inventory_keeps_repeated_rows_separate_and_scopes_fallback_seats(self):
+        def make_seat(label, column, area):
+            return dict(label=label, column=column, area_id=area, sellable=True, status='available')
+
+        layout = {'areas': [{'area_id': 'A', 'name': 'Balcony', 'price': 200},
+                            {'area_id': 'B', 'name': 'Lower Balcony', 'price': 125}],
+                  'rows': [{'label': 'J', 'seats': [make_seat('J1', 1, 'A'), make_seat('J2', 2, 'B')]},
+                           {'label': 'K', 'seats': [make_seat('K1', 1, 'A'), make_seat('K2', 2, 'A'),
+                                                    make_seat('K3', 3, 'B'), make_seat('K4', 4, 'B')]}]}
+        self.assertEqual(categorized_row_inventory(layout, SELECTION)[0], 'unavailable')
+        self.assertEqual(categorized_row_inventory(layout, replace(SELECTION, seat_category='BALCONY'))[:4],
+                         ('unavailable', ('J1',), '', 'Balcony'))
+        lower = replace(SELECTION, seat_category='Lower Balcony', nearby_rows=('K',))
+        status, seats, _, name, filtered = categorized_row_inventory(layout, lower)
+        self.assertEqual((status, seats, name), ('unavailable', ('J2',), 'Lower Balcony'))
+        self.assertEqual(nearby_seats(filtered, lower), ((SeatGroup('K', ('K3', 'K4'), 250, 'Lower Balcony'),), True))
+        self.assertEqual(categorized_row_inventory(layout, replace(SELECTION, seat_category='Upper Balcony'))[0], 'unknown')
+        layout['rows'][0]['seats'].append(make_seat('J3', 3, 'unlabelled'))
+        self.assertEqual(categorized_row_inventory(layout, lower)[0], 'unknown')
+        layout['rows'][0]['seats'] = [make_seat('J1', 1, None), make_seat('J2', 2, None)]
+        self.assertEqual(categorized_row_inventory(layout, SELECTION)[0], 'unknown')
+
+    def test_feed_requires_category_evidence_before_confirming_the_requested_row(self):
+        selection = replace(SELECTION, seat_category='Balcony')
+        payload = {'booking': 'open', 'show_time': '19:30', 'available_seats': ['J1', 'J2'],
+                   'seat_categories': ['Balcony', 'Lower Balcony']}
+        with patch('ticket_sources.read_url', return_value=json.dumps(payload)) as read:
+            result = check_feed(selection, 'https://example.com/check', '', NOW, include_categories=True)
+            self.assertEqual((result.booking, result.row, result.seat_categories), ('open', 'unknown', ('Balcony', 'Lower Balcony')))
+            self.assertIn('seat_category=Balcony', read.call_args.args[0])
+            self.assertIn('include_categories=true', read.call_args.args[0])
+            read.return_value = json.dumps(payload | {'seat_category': 'Lower Balcony'})
+            self.assertEqual(check_feed(selection, 'https://example.com/check', '', NOW).row, 'unknown')
+            read.return_value = json.dumps(payload | {'seat_category': 'Balcony'})
+            verified = check_feed(selection, 'https://example.com/check', '', NOW)
+            self.assertEqual((verified.row, verified.seat_category), ('available', 'Balcony'))
+
+    def test_feed_verifies_linked_session_and_accepts_nearby_inventory(self):
+        selection = replace(SELECTION, session_id='linked-123', movie_ids=('mv1234',), cinema_id='42', nearby_rows=('I', 'K'))
+        payload = {'booking': 'open', 'show_time': '19:30', 'session_id': 'linked-123', 'available_seats': [],
+                   'nearby_groups': [{'row': 'I', 'seats': ['I3', 'I4'], 'price': 400, 'center_distance': 2},
+                                     {'row': 'K', 'seats': ['K9', 'K10'], 'price': 250}]}
+        with patch('ticket_sources.read_url', return_value=json.dumps(payload)) as read:
+            result = check_feed(selection, 'https://example.com/check', '', NOW)
+            self.assertEqual((result.row, result.alternatives[0]), ('unavailable', SeatGroup('I', ('I3', 'I4'), 400)))
+            self.assertEqual(result.shows[0].key, 'linked-123')
+            self.assertIn('nearby_rows=I%2CK', read.call_args.args[0])
+            self.assertIn('movie_ids=mv1234', read.call_args.args[0])
+            read.return_value = json.dumps(payload | {'session_id': 'other-show'})
+            self.assertEqual(check_feed(selection, 'https://example.com/check', '', NOW).booking, 'unknown')
+
+    def test_feed_keeps_different_formats_in_separate_sessions_at_one_time(self):
+        first = {'booking': 'open', 'show_time': '19:30', 'session_id': 'flat', 'language': 'Hindi',
+                 'format': '2D', 'available_seats': []}
+        second = dict(first, session_id='imax', format='IMAX', available_seats=['J1', 'J2'])
+        with patch('ticket_sources.read_url', return_value=json.dumps({'shows': [first, second]})) as read:
+            result = check_feed(SELECTION, 'https://example.com/check', '', NOW)
+            self.assertEqual((result.format, result.row), ('IMAX', 'available'))
+            self.assertEqual({show.key for show in result.shows}, {'flat', 'imax'})
+            pinned = check_feed(replace(SELECTION, session_id='flat'), 'https://example.com/check', '', NOW)
+            self.assertEqual([(show.key, show.row) for show in pinned.shows], [('flat', 'unavailable')])
+            read.return_value = json.dumps({'shows': [first, first]})
+            with self.assertRaises(SourceError):
+                check_feed(SELECTION, 'https://example.com/check', '', NOW)
 
     def test_adjacent_seats_stop_at_an_aisle_and_require_positions(self):
         seats = [dict(label=f'J{x}', column=column, area_id='A', status='available', sellable=True)
@@ -156,6 +298,20 @@ class SourceTests(unittest.TestCase):
             village = replace(selection, city='Village Example', booking_region='Rajamahendravaram')
             self.assertEqual(bookmyshow_showtimes(village, NOW), ('19:30',))
         with patch('bookmyshow.read_url', return_value=seats_page(key, listing, 'kakinada')):
+            with self.assertRaisesRegex(SourceError, 'different city or date'):
+                bookmyshow_showtimes(selection, NOW)
+
+    def test_bookmyshow_accepts_vizag_alias_on_existing_links_but_rejects_wrong_dates(self):
+        self.assertEqual(city_slug('bms', 'Visakhapatnam'), 'vizag-visakhapatnam')
+        selection = replace(SELECTION, platform='bms', city='Vizag',
+                            url='https://seats.movie/vizag/cinemas/example-cinema-exam')
+        key = '/api/venues/EXAM/showtimes?city=vizag&date=20261217'
+        listing = {'venue': {'venue_code': 'EXAM', 'name': 'Example Cinema', 'source': 'bookmyshow'},
+                   'date_code': '20261217', 'events': [{'title': 'Example', 'variants': [{'event_code': 'ET1', 'shows': [
+                       {'session_id': '123', 'show_datetime': f'{DATE}T19:30:00+05:30'}]}]}]}
+        with patch('bookmyshow.read_url', return_value=seats_page(key, listing, 'vizag-visakhapatnam')):
+            self.assertEqual(bookmyshow_showtimes(selection, NOW), ('19:30',))
+        with patch('bookmyshow.read_url', return_value=seats_page(key, listing, 'vizag-visakhapatnam', '20261218')):
             with self.assertRaisesRegex(SourceError, 'different city or date'):
                 bookmyshow_showtimes(selection, NOW)
 
@@ -278,7 +434,8 @@ class SourceTests(unittest.TestCase):
             any_show = replace(SELECTION, time='*')
             open_english = check_district(any_show, NOW, cache=cache)
             self.assertEqual((open_english.booking, open_english.language), ('open', 'English'))
-            read.assert_called_once_with(dated, 'text/html')
+            self.assertEqual([show.language for show in open_english.shows], ['English', 'Hindi'])
+            self.assertEqual([call.args[0] for call in read.call_args_list], [dated, dated + '&frmtid=Hin2'])
 
             hindi_watch = replace(SELECTION, language='Hindi', format='IMAX')
             open_hindi = check_district(hindi_watch, NOW, cache=cache)
@@ -343,6 +500,98 @@ class SourceTests(unittest.TestCase):
 
 
 class NotificationTests(unittest.TestCase):
+    def test_alert_modes_deliver_only_the_requested_kind(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'test.db'
+            initialize(path)
+            booking = replace(SELECTION, alert_mode='booking')
+            seats = replace(SELECTION, alert_mode='seats')
+            with database(path) as db:
+                for number, watch in enumerate((booking, seats), 1):
+                    db.execute('INSERT INTO watches (chat, watch_number, selection) VALUES (42, ?, ?)',
+                               (number, json.dumps(asdict(watch))))
+            open_without_seats = Availability('open', show='19:30')
+            available = Availability('open', row='available', show='19:30', seats=('J1', 'J2'))
+            save_result(path, 1, booking, available, NOW)
+            save_result(path, 2, seats, open_without_seats, NOW)
+            save_result(path, 2, seats, available, NOW + timedelta(minutes=1))
+            with database(path) as db:
+                alerts = [row['message'] for row in db.execute('SELECT message FROM alerts ORDER BY id')]
+            self.assertEqual(len(alerts), 2)
+            self.assertIn('Tickets available to book', alerts[0])
+            self.assertIn('Seats available in your row', alerts[1])
+
+    def test_new_sessions_and_nearby_alerts_survive_failed_checks(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'test.db'
+            initialize(path)
+            selection = replace(SELECTION, date='2099-01-01', time='*', nearby_rows=('I',))
+            with database(path) as db:
+                db.execute('INSERT INTO watches (chat, watch_number, selection) VALUES (42, 1, ?)',
+                           (json.dumps(asdict(selection)),))
+
+            early = ShowAvailability('session-A', '18:30', 'open', language='Telugu')
+            late = ShowAvailability('session-B', '18:30', 'open', language='Hindi')
+            options = (SeatGroup('I', ('I3', 'I4')),)
+            save_result(path, 1, selection, Availability('open', shows=(early,), movie_ids=('mv1234',), cinema_id='42',
+                                                         source='Configured availability feed'), NOW)
+            save_result(path, 1, selection, Availability('unknown', source='Configured availability feed'), NOW + timedelta(minutes=1))
+            with database(path) as db:
+                watch = db.execute('SELECT latest, source_identity FROM watches').fetchone()
+            failed = json.loads(watch['latest'])
+            self.assertEqual((failed['previous_booking'], failed['verified_at']), ('open', NOW.isoformat()))
+            self.assertEqual(json.loads(watch['source_identity']), {'movie_ids': ['mv1234'], 'cinema_id': '42'})
+
+            known = Availability('open', shows=(early, late))
+            save_result(path, 1, selection, known, NOW + timedelta(minutes=2))
+            initialize(path)
+            save_result(path, 1, selection, known, NOW + timedelta(minutes=3))
+            close = replace(early, row='unavailable', alternatives=options, alternatives_checked=True)
+            nearby = replace(known, shows=(close, late))
+            save_result(path, 1, selection, nearby, NOW + timedelta(minutes=4))
+            save_result(path, 1, selection, Availability('unknown'), NOW + timedelta(minutes=5))
+            save_result(path, 1, selection, nearby, NOW + timedelta(minutes=6))
+            with database(path) as db:
+                alerts = [item[0] for item in db.execute('SELECT message FROM alerts ORDER BY id')]
+            self.assertEqual(len(alerts), 3)
+            self.assertIn('Hindi', alerts[1])
+            self.assertIn('Seats available in nearby rows', alerts[2])
+            self.assertIn('I3, I4', alerts[2])
+
+    def test_monitor_groups_shared_pages_and_prioritizes_upcoming_shows(self):
+        bms = replace(SELECTION, platform='bms', date=NOW.date().isoformat(), time='11:30',
+                      url='https://seats.movie/hyderabad/cinemas/example-cinema-exam')
+        same_page = replace(bms, time='17:30', row='K')
+        future = replace(SELECTION, date=(NOW.date() + timedelta(days=8)).isoformat())
+        monitor = Monitor(None, Mock(), {}, 40, threading.Event(), threading.Event())
+        watches = [{'id': index, 'revision': 0, 'selection': json.dumps(asdict(selection)),
+                    'source_identity': '{}', 'latest': None}
+                   for index, selection in enumerate((future, same_page, bms), 1)]
+        grouped = list(monitor.due_groups(watches, NOW))
+        self.assertEqual([[item[1][0] for item in group] for group in grouped], [[3, 2], [1]])
+        self.assertEqual(monitor.poll_delay(bms, NOW, Availability('unknown')), 60)
+        self.assertEqual(monitor.poll_delay(future, NOW, Availability('unknown')), 900)
+        opens_soon = Availability('waiting', booking_opens_at=(NOW + timedelta(minutes=30)).isoformat())
+        self.assertEqual(monitor.poll_delay(future, NOW, opens_soon), 60)
+        monitor.cooldown['bms'] = float('inf')
+        self.assertEqual([[item[1][0] for item in group] for group in monitor.due_groups(watches, NOW)], [[1]])
+
+    def test_linked_watch_learns_its_end_time_from_a_verified_session(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'test.db'
+            initialize(path)
+            selection = replace(SELECTION, date=NOW.date().isoformat(), time='*', session_id='exact-link')
+            with database(path) as db:
+                db.execute('INSERT INTO watches (chat, watch_number, selection) VALUES (42, 1, ?)',
+                           (json.dumps(asdict(selection)),))
+            result = Availability('open', show='10:20', shows=(ShowAvailability('exact-link', '10:20', 'open'),))
+            save_result(path, 1, selection, result, NOW)
+            monitor = Monitor(path, Mock(), {}, 60, threading.Event(), threading.Event())
+            with database(path) as db:
+                watches = db.execute('SELECT * FROM watches').fetchall()
+            self.assertEqual(next(monitor.due_groups(watches, NOW))[0][2].time, '10:20')
+            self.assertEqual(list(monitor.due_groups(watches, NOW + timedelta(minutes=21))), [])
+
     def test_any_showtime_alerts_when_one_show_restocks_while_another_stays_available(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'test.db'
@@ -720,6 +969,199 @@ class WatchManagementTests(unittest.TestCase):
 
 
 class WatchSetupTests(unittest.TestCase):
+    def test_city_opens_theatre_picker_with_pages_or_manual_entry_for_both_providers(self):
+        for platform in ('bms', 'district'):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as folder, \
+                    patch('bot.listing_directory') as listing, patch('bot.district_theatre_directory') as district:
+                path = Path(folder) / 'test.db'
+                initialize(path)
+                wake, telegram = threading.Event(), Mock()
+                password = 'test-passphrase-1234'
+                chat = {'id': 42, 'type': 'private'}
+                cinemas = tuple(Listing(f't{number}' if platform == 'bms' else str(number), f'Theatre {number:02}',
+                                         f'https://seats.movie/hyderabad/cinemas/theatre-t{number}' if platform == 'bms' else '',
+                                         'hyderabad', ('Example',) if platform == 'district' and number == 10 else ())
+                                for number in range(1, 11))
+                listing.return_value = district.return_value = cinemas
+
+                def send(text):
+                    handle_update(telegram, path, {'message': {'chat': chat, 'text': text}}, password, {}, wake)
+                    return telegram.send.call_args.args[1]
+
+                def tap(prompt, label):
+                    data = next(button['callback_data'] for row in prompt.keyboard for button in row if button['text'] == label)
+                    callback = {'id': 'theatre', 'from': {'id': 42}, 'message': {'chat': chat, 'message_id': 25}, 'data': data}
+                    handle_update(telegram, path, {'callback_query': callback}, password, {}, wake)
+                    return telegram.edit.call_args.args[2]
+
+                send(f'/start {password}')
+                for text in ('/watch', platform, 'Example'):
+                    send(text)
+                picker = send('Hyderabad')
+                self.assertIn('Which theatre in Hyderabad?', picker.text)
+                self.assertIn('1–8 of 10', picker.text)
+                self.assertEqual(picker.keyboard[0][0]['text'], 'Theatre 01' if platform == 'bms' else 'Theatre 10')
+                second = tap(picker, 'Next ›')
+                self.assertIn('9–10 of 10', second.text)
+                tapped = 'Theatre 10' if platform == 'bms' else 'Theatre 09'
+                self.assertIn('Which date', tap(second, tapped).text)
+                with database(path) as db:
+                    draft = json.loads(db.execute('SELECT answers FROM watch_drafts').fetchone()[0])
+                self.assertEqual(draft['theatre'], tapped)
+                self.assertEqual(draft['cinema_id'], 'T10' if platform == 'bms' else '9')
+                if platform == 'bms':
+                    self.assertEqual(draft['url'], cinemas[-1].url)
+                else:
+                    self.assertNotIn('url', draft)
+
+                send('/cancel')
+                for text in ('/watch', platform, 'Example'):
+                    send(text)
+                self.assertIn('Type the theatre name', tap(send('Hyderabad'), 'Type theatre name').text)
+                self.assertIn('Which date', send('Unlisted Village Theatre').text)
+                with database(path) as db:
+                    draft = json.loads(db.execute('SELECT answers FROM watch_drafts').fetchone()[0])
+                self.assertEqual(draft['theatre'], 'Unlisted Village Theatre')
+                self.assertNotIn('cinema_id', draft)
+
+                send('/cancel')
+                listing.side_effect = district.side_effect = SourceError('Directory unavailable')
+                for text in ('/watch', platform, 'Example'):
+                    send(text)
+                self.assertIn('directory could not be reached', send('Hyderabad').text)
+                self.assertIn('Which date', send('Offline Theatre').text)
+
+    def test_watch_picker_saves_screen_scoped_row_price_and_alert_mode(self):
+        url = 'https://seats.movie/vizag-visakhapatnam/cinemas/example-cinema-exam'
+        cinema = Listing('exam', 'Example Cinema', url, 'vizag-visakhapatnam')
+        slots = (ShowtimeSlot('08:00', 'Jagadamba', 'English', '3D'),
+                 ShowtimeSlot('08:00', 'Ramadevi 4K', 'Telugu', '2D'))
+
+        def showtimes(selection, minute):
+            return ShowtimeOptions(('08:00',), ('ET101', 'ET102'), 'EXAM',
+                                   tuple(slot for slot in slots if not selection.screen or slot.screen == selection.screen))
+
+        with tempfile.TemporaryDirectory() as folder, patch('bot.listing_directory', return_value=(cinema,)), \
+                patch('bot.lookup_showtimes', side_effect=showtimes), \
+                patch('bot.lookup_seat_categories', return_value=('Balcony',)), \
+                patch('bot.lookup_seat_rows', return_value=('F', 'G')) as rows:
+            path = Path(folder) / 'test.db'
+            initialize(path)
+            wake, telegram = threading.Event(), Mock()
+            secret = 'test-passphrase-1234'
+            chat = {'id': 42, 'type': 'private'}
+
+            def send(text):
+                handle_update(telegram, path, {'message': {'chat': chat, 'text': text}}, secret, {}, wake)
+                return telegram.send.call_args.args[1]
+
+            def tap(message, label):
+                data = next(button['callback_data'] for row in message.keyboard for button in row if button['text'] == label)
+                callback = {'id': 'tap', 'from': {'id': 42}, 'message': {'chat': chat, 'message_id': 25}, 'data': data}
+                telegram.send.reset_mock()
+                telegram.edit.reset_mock()
+                handle_update(telegram, path, {'callback_query': callback}, secret, {}, wake)
+                return telegram.edit.call_args.args[2] if telegram.edit.called else telegram.send.call_args.args[1]
+
+            for value in (f'/start {secret}', '/watch', 'bms', 'Example', 'Vizag', 'Example Cinema'):
+                send(value)
+            screens = tap(send('2099-01-01'), 'Choose screen')
+            self.assertIn('08:00 IST · Jagadamba · English · 3D', screens.text)
+            pick_time = tap(screens, 'Ramadevi 4K')
+            self.assertIn('Screen · Ramadevi 4K', pick_time.text)
+            row = tap(pick_time, '08:00')
+            row = tap(tap(row, 'Choose seat category'), 'Balcony')
+            choices = tap(row, 'Browse rows')
+            self.assertIn('Category · Balcony', choices.text)
+            self.assertEqual((rows.call_args.args[0].screen, rows.call_args.args[0].seat_category), ('Ramadevi 4K', 'Balcony'))
+            self.assertIn('How many seats', tap(choices, 'F').text)
+            review = send('2')
+            self.assertIn('Booking region · Vizag (Visakhapatnam)', review.text)
+            tap(tap(review, 'Preferences'), 'Price ceiling')
+            review = send('250')
+            review = tap(tap(tap(review, 'Preferences'), 'Alert types'), 'My seats are available')
+            tap(review, 'Save watch')
+            with database(path) as db:
+                watch = Selection(**json.loads(db.execute('SELECT selection FROM watches').fetchone()[0]))
+            self.assertEqual((watch.screen, watch.seat_category, watch.row, watch.alert_mode, watch.max_seat_price),
+                             ('Ramadevi 4K', 'Balcony', 'F', 'seats', 250))
+
+    def test_category_picker_saves_published_name_and_can_change_it_from_watch_card(self):
+        cinema_url = 'https://seats.movie/hyderabad/cinemas/example-cinema-exam'
+        provider_link = 'https://in.bookmyshow.com/movies/hyd/seat-layout/ET5678/EXAM/444/20990101'
+        cinema = Listing('exam', 'Example Cinema', cinema_url, 'hyderabad')
+        with tempfile.TemporaryDirectory() as folder, patch('bot.listing_directory', return_value=(cinema,)), \
+                patch('bot.bookmyshow_link_details', return_value={'movie': 'Example', 'time': '20:31'}), \
+                patch('bot.lookup_seat_categories', return_value=('Balcony', 'Lower Balcony')) as categories:
+            path = Path(folder) / 'test.db'
+            initialize(path)
+            wake, telegram = threading.Event(), Mock()
+            secret = 'test-passphrase-1234'
+            chat = {'id': 42, 'type': 'private'}
+
+            def send(text):
+                handle_update(telegram, path, {'message': {'chat': chat, 'text': text}}, secret, {}, wake)
+                return telegram.send.call_args.args[1]
+
+            def tap(message, label):
+                data = next(button['callback_data'] for row in message.keyboard for button in row if button['text'] == label)
+                callback = {'id': 'tap', 'from': {'id': 42}, 'message': {'chat': chat, 'message_id': 25}, 'data': data}
+                telegram.send.reset_mock()
+                telegram.edit.reset_mock()
+                handle_update(telegram, path, {'callback_query': callback}, secret, {}, wake)
+                return telegram.edit.call_args.args[2] if telegram.edit.called else telegram.send.call_args.args[1]
+
+            send(f'/start {secret}')
+            categories_prompt = tap(send(provider_link), 'Choose seat category')
+            categories.assert_called_once()
+            self.assertEqual(categories.call_args.args[0].session_id, '444')
+            self.assertIn('Lower Balcony', tap(categories_prompt, 'Lower Balcony').text)
+            send('J')
+            self.assertIn('Lower Balcony', send('2').text)
+            saved = send('Save watch')
+            menu = tap(saved, 'Change seats')
+            category_prompt = tap(menu, 'Seat category')
+            editing = tap(category_prompt, 'Balcony')
+            tap(editing, 'Save watch')
+            with database(path) as db:
+                selection = Selection(**json.loads(db.execute('SELECT selection FROM watches').fetchone()[0]))
+            self.assertEqual((selection.seat_category, selection.row, selection.session_id), ('Balcony', 'J', '444'))
+
+    def test_pasting_bookmyshow_seat_link_prefills_and_saves_its_exact_session(self):
+        cinema_url = 'https://seats.movie/hyderabad/cinemas/example-cinema-exam'
+        provider_link = 'https://in.bookmyshow.com/movies/hyd/seat-layout/ET5678/EXAM/444/20990101'
+        cinema = Listing('exam', 'Example Cinema', cinema_url, 'hyderabad')
+        cinema_payload = {'venue': {'name': cinema.name}, 'events': [{'title': 'Example', 'variants': [
+            {'event_code': 'ET5678', 'language': 'Telugu', 'dimension': '3D', 'shows': [
+                {'session_id': '444', 'show_datetime': '2099-01-01T20:31:00+05:30'},
+                {'session_id': '555', 'show_datetime': '2099-01-01T20:31:00+05:30'},
+            ]},
+        ]}]}
+        with tempfile.TemporaryDirectory() as folder, patch('bot.listing_directory', return_value=(cinema,)), \
+                patch('bookmyshow.cinema_listing', return_value=('20990101', cinema_payload)):
+            path = Path(folder) / 'test.db'
+            initialize(path)
+            wake, telegram = threading.Event(), Mock()
+            secret = 'test-passphrase-1234'
+            chat = {'id': 42, 'type': 'private'}
+
+            def send(text):
+                handle_update(telegram, path, {'message': {'chat': chat, 'text': text}}, secret, {}, wake)
+                return telegram.send.call_args.args[1]
+
+            send(f'/start {secret}')
+            send('/watch')
+            self.assertIn('Which seat row', send(provider_link).text)
+            send('J')
+            review = send('2')
+            self.assertIn('Showtime verified', review.text)
+            self.assertIn('20:31 IST', review.text)
+            self.assertIn('Watch #1 saved', send('Save watch').text)
+            with database(path) as db:
+                selection = Selection(**json.loads(db.execute('SELECT selection FROM watches').fetchone()[0]))
+            self.assertEqual((selection.movie_ids, selection.cinema_id, selection.session_id), (('ET5678',), 'EXAM', '444'))
+            self.assertEqual((selection.language, selection.format, selection.url), ('Telugu', '3D', cinema_url))
+
     def test_village_watch_can_wait_for_listing_in_a_different_booking_region(self):
         day = '2099-01-01'
         movie = 'କଳା'
@@ -855,7 +1297,7 @@ class WatchSetupTests(unittest.TestCase):
             self.assertIn('has expired', telegram.call.call_args.args[1]['text'])
 
     def test_guided_setup_validates_and_saves_only_after_confirmation(self):
-        with tempfile.TemporaryDirectory() as folder, patch('bot.lookup_showtimes', return_value=('08:00', '19:35')), \
+        with tempfile.TemporaryDirectory() as folder, patch('bot.lookup_showtimes', return_value=ShowtimeOptions(('08:00', '19:35'))), \
                 patch('bot.listing_directory', return_value=()):
             path = Path(folder) / 'test.db'
             initialize(path)
@@ -929,7 +1371,7 @@ class WatchSetupTests(unittest.TestCase):
     def test_time_picker_accepts_published_and_custom_times_without_typing(self):
         for mode, expected in (('published', '19:35'), ('custom', '19:37')):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder, \
-                    patch('bot.lookup_showtimes', return_value=('19:35',) if mode == 'published' else ()) as lookup:
+                    patch('bot.lookup_showtimes', return_value=ShowtimeOptions(('19:35',) if mode == 'published' else ())) as lookup:
                 path = Path(folder) / 'test.db'
                 initialize(path)
                 wake, telegram = threading.Event(), Mock()
@@ -984,7 +1426,7 @@ class WatchSetupTests(unittest.TestCase):
         for platform, theatre, item in (('BookMyShow', 'Art Cinemas Vanasthalipuram', art),
                                          ('District', 'Example Cinema', district)):
             with self.subTest(platform=platform), tempfile.TemporaryDirectory() as folder, \
-                    patch('bot.listing_directory', return_value=(item,)), patch('bot.lookup_showtimes', return_value=('19:35',)):
+                    patch('bot.listing_directory', return_value=(item,)), patch('bot.lookup_showtimes', return_value=ShowtimeOptions(('19:35',))):
                 path = Path(folder) / 'test.db'
                 initialize(path)
                 wake, telegram = threading.Event(), Mock()
@@ -1011,7 +1453,7 @@ class WatchSetupTests(unittest.TestCase):
                  'https://seats.movie/hyderabad/show/ACEV/27290?date=20261217&event=ET00439706&n=2')
         for url in links:
             with self.subTest(url=url), tempfile.TemporaryDirectory() as folder, \
-                    patch('bot.listing_directory', return_value=(art,)), patch('bot.lookup_showtimes', return_value=()):
+                    patch('bot.listing_directory', return_value=(art,)), patch('bot.lookup_showtimes', return_value=ShowtimeOptions()):
                 path = Path(folder) / 'test.db'
                 initialize(path)
                 wake, telegram = threading.Event(), Mock()
@@ -1035,7 +1477,7 @@ class WatchSetupTests(unittest.TestCase):
         for theatre in ('Geetha Cinemas', 'Unknown local name'):
             with self.subTest(theatre=theatre), tempfile.TemporaryDirectory() as folder, \
                     patch('bot.listing_directory', return_value=(apsara, *others)), \
-                    patch('bot.lookup_showtimes', return_value=('19:35',)):
+                    patch('bot.lookup_showtimes', return_value=ShowtimeOptions(('19:35',))):
                 path = Path(folder) / 'test.db'
                 initialize(path)
                 wake, telegram = threading.Event(), Mock()
