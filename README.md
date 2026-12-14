@@ -1,127 +1,203 @@
 # Movie Ticket Watch
 
-A Telegram bot for monitoring tickets by movie, city, theatre, date, showtime and seat row. It alerts you when bookings first open, when the row first has your requested number of seats, and when that number becomes available again after a confirmed shortage. Watches and pending alerts survive a restart.
+Movie Ticket Watch is a Telegram bot that alerts you when movie bookings open or when seats matching your preferences become available. Choose a platform, movie, theatre, date, and showtime, then specify the seats you want. The bot monitors availability and sends you a link when the source provides one. You complete the booking with the provider.
 
-You can enter any Indian city, town, village or theatre, and any film language. Live coverage depends on the booking source. A cinema without an online listing or a connected feed cannot provide booking or seat alerts.
+[Quick start](#quick-start-on-windows) · [Create a watch](#create-a-watch) · [Commands](#telegram-commands) · [Troubleshooting](#troubleshooting) · [Availability feeds](#availability-feeds)
 
 ## Platform coverage
 
-| Platform | Booking checks | Exact row checks |
+| Platform | Booking availability | Seat availability |
 | --- | --- | --- |
-| District | The public city movie page is checked for the selected date. The bot follows published language links when needed and can confirm whether a matching show is bookable or sold out. An absent show is reported as unconfirmed. | The browser reads seat numbers from a verified show’s public seat-selection page. A configured seat data feed takes precedence. |
-| BookMyShow | The bot reads BookMyShow listings published on the public seats.movie cinema page. If seats.movie omits a showtime that appears on BookMyShow, the bot cannot use that showtime for alerts. | The bot reports available seat numbers when seats.movie has a current BookMyShow seat map for the show. |
+| District | Uses the public movie listing for the selected booking region and date. | Reads the public seat map for a verified session with [optional browser setup](#optional-district-seat-maps). |
+| BookMyShow | Uses BookMyShow showtimes published on the [seats.movie cinema page](https://seats.movie/). | Uses the seat map on seats.movie when it has a current map for that show. |
 
-Direct BookMyShow requests returned HTTP 403 during testing, so the bot uses the public seats.movie pages. District offers a personal-use connector for supported clients and directs product integrations to its partner team. See the [seats.movie coverage notes](https://seats.movie/support) and [District connector documentation](https://studio.district.in/mcp/).
+Coverage depends on what each source publishes for your location and date. A BookMyShow showtime can appear on BookMyShow before it appears on seats.movie. An [availability feed](#availability-feeds) can supply booking and seat data for either platform. [seats.movie coverage and refresh notes](https://seats.movie/support)
 
-## Run on Windows
+## Quick start on Windows
 
-1. Create a Telegram bot by sending `/newbot` to [BotFather](https://t.me/BotFather).
-2. Run `Copy-Item .env.example .env`. Edit `.env` and set `TELEGRAM_BOT_TOKEN` and a private `BOT_PASSPHRASE` of at least 16 characters. Keep the token local.
-3. For District seat maps, run `python -m pip install playwright`. The default on Windows uses Microsoft Edge in a separate headless session. If using bundled Chromium instead, run `python -m playwright install chromium` and set `DISTRICT_BROWSER=chromium` in `.env`. `DISTRICT_BROWSER=off` runs District listing checks without a browser.
-4. From this folder, run `python bot.py --supervise` with Python 3.10 or later. This mode restarts the bot if a monitoring or delivery worker fails. Use `python bot.py` for a single run. The bot stores its state in `data/watches.sqlite3`. Keep one copy running on an internet-connected machine for continuous monitoring.
-5. Open your bot in Telegram and send `/start YOUR_PASSPHRASE` in a private chat. The first chat to enter the correct passphrase becomes the owner.
+1. Install Python 3.10 or later and open PowerShell in the repository folder. If you need a local copy, run these commands first.
+
+   ```powershell
+   git clone https://github.com/vutikurishanmukha9/BMS-Bot.git
+   Set-Location BMS-Bot
+   ```
+
+2. In Telegram, send `/newbot` to [@BotFather](https://t.me/BotFather) and save the bot username and token. [Telegram bot setup guide](https://core.telegram.org/bots/tutorial#obtain-your-bot-token)
+
+3. Create `.env` from the example if you are setting up the bot for the first time.
+
+   ```powershell
+   if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+   notepad .env
+   ```
+
+   Set `TELEGRAM_BOT_TOKEN` to the token from BotFather. Set `BOT_PASSPHRASE` to a private passphrase of at least 16 characters. The token connects the program to Telegram. The passphrase activates your owner chat. Keep both private.
+
+4. If you want seat alerts from District's public seat maps, complete the [District browser setup](#optional-district-seat-maps). Then start the bot.
+
+   ```powershell
+   python bot.py --supervise
+   ```
+
+   Supervised mode restarts the bot after a monitoring or delivery worker failure. For a single run, use `python bot.py`. Run one instance per bot token and keep it running on an internet-connected machine. Press **Ctrl+C** to stop it.
+
+5. Open a private Telegram chat with your bot and send `/start YOUR_PASSPHRASE`, substituting the value from `.env`. The first chat to enter the correct passphrase becomes the owner. Send `/watch` to create your first watch.
+
+### Optional District seat maps
+
+To check individual District seats through the public booking site, install Playwright using the same Python installation that runs the bot.
+
+```powershell
+python -m pip install playwright
+```
+
+| `DISTRICT_BROWSER` | What to use |
+| --- | --- |
+| `msedge` | An installed copy of Microsoft Edge. This is the Windows default. |
+| `chrome` | An installed copy of Google Chrome. |
+| `chromium` | Playwright's bundled Chromium. Run `python -m playwright install chromium`. |
+| `off` | District public booking checks only. A configured District feed can still provide seat data. |
+
+Set the browser in `.env` and restart the bot. The browser reads the seat map in a separate headless session. [Playwright browser setup](https://playwright.dev/python/docs/browsers)
+
+## Create a watch
+
+1. Send `/watch`. Choose **BookMyShow** or **District**, then enter the movie and your city, town, or village.
+2. Pick a theatre from the list, or use **Type theatre name** to enter it yourself. Choose the date on the calendar. **Today**, **Tomorrow**, and all displayed showtimes use India Standard Time (IST).
+3. Pick a published showtime, choose **Any showtime** to watch the full date, or use **Pick a time** to enter a missing time. When a configured feed supplies showtimes, those appear in the picker.
+4. Enter a row such as `J`, or choose **Any row, any seat**. Enter how many seats you want, from 1 to 10.
+5. Review the theatre, date, time, and booking region. Open **Preferences** to adjust alerts and seat filters, then tap **Save watch**. Use **Back** to change an answer, `/cancel` to discard the draft, or `/watch` to resume it later.
+
+### Start from a link or find a missing listing
+
+- **Exact show.** Send `/watch` followed by a BookMyShow or District seat-selection link, or paste the link at the first watch prompt. The bot fills in the details it can verify. Enter the location or date if prompted. The review card shows when the linked session is still awaiting verification.
+- **Different booking region.** Tap **Search another region** if the source lists your theatre under a nearby city or a different spelling. Your watch keeps the locality you entered and shows which booking region is queried.
+- **Listing link.** At the listing prompt, paste a BookMyShow cinema or seat-selection link, a seats.movie cinema or show link, or a District movie link for the chosen region.
+- **Listing still missing.** Tap **Watch by name** to keep checking for a matching public listing. Use the movie and theatre names as published by the source. With a configured feed, use **Skip link** to monitor without a public listing link.
+
+Create one watch per platform if you want to track both.
+
+### Seat preferences
+
+| Setting | How it works |
+| --- | --- |
+| **Seat row** | Choose a specific row or **Any row, any seat**. With any row, seats may be spread across multiple rows unless you require **Seats together**. |
+| **Seats together** | Requires a contiguous group in one row. Aisles and gaps break a group. The source must publish enough position information to verify it. |
+| **Seat category** | Choose a published category or type a name such as `Balcony`. For a specific row, matching row labels in separate categories are evaluated independently. |
+| **Screen** | Use **Choose screen** at the showtime or row step, or select **All matching screens**. Use **Browse rows** to see published row labels for the chosen screen and category when available. You can type the screen or row label when those options are missing. |
+| **Language and format** | Any language and format qualify by default. Use the names shown on the booking site to narrow the watch. |
+| **Price ceiling** | Sets the maximum published price in INR per seat. It applies to preferred and nearby seats. Fees may be extra. |
+| **Nearby rows** | For a specific preferred row, enter a range such as `H-K` or a list such as `H, I, K`. The bot can suggest up to three contiguous groups when the preferred row falls short. Send `Off` to disable suggestions. |
+| **Alert types** | Choose **Booking opens**, **My seats are available**, or **Both**. **Both** is the default. Seat alerts include nearby suggestions if you enable them. |
+
+To change a saved watch, open it from `/list` and tap **Edit** or **Change seats**.
 
 ## Telegram commands
 
-Send `/watch` in Telegram. Choose the platform and enter the movie and city, town or village. The bot immediately lists theatres published for that area. Tap a theatre or choose **Type theatre name** if yours is missing. District puts theatres listing your movie first when its directory includes that information. Choose a date, showtime, row and seat count, then review the summary and tap **Save watch**. Use **Back** to correct an answer or `/cancel` to discard the draft. Send `/watch` again to resume an unfinished setup.
+| Command | What it does |
+| --- | --- |
+| `/help` | Show the bot's command guide. |
+| `/watch` | Create a watch or resume an unfinished setup. |
+| `/back`, `/cancel` | Go back one setup step or discard the current draft. |
+| `/list` | Open your watch cards. Use **More watches** to see the next page. |
+| `/status 1` | Show the latest booking and seat status for watch #1. |
+| `/edit 1` | Edit the watch and keep its number. |
+| `/pause 1`, `/resume 1` | Pause checks and clear pending alerts for the watch, or resume with a fresh check. |
+| `/stop 1` | Remove the watch. |
+| `/clear` | Ask for confirmation before deleting eligible recent messages in the private chat. |
+| `/health` | Owner only. Show the last completed monitoring and delivery cycles, the pending alert count, and the oldest recorded alert age. |
 
-At **Which seat row?**, choose **Any row, any seat** to watch the entire show for the number of seats you request. Seats can be in different rows. Turn on **Seats together** to require a contiguous group in one row. A selected category and price ceiling also apply to this option. To update a saved watch, use **Change seats → Seat row**.
+Replace `1` with the watch number shown by `/list`. Each chat can have up to 25 active watches, including paused watches that have yet to end.
 
-To start from an exact show, send `/watch` followed by its BookMyShow or District **seat-selection link**, or paste the link at the first prompt. The bot takes provider IDs from the link and fills in details it can verify. For District links without a location or date, enter those when prompted. If the public listing has yet to verify the linked session, the review screen says so. A confirmed selection remembers published movie and cinema IDs when available.
+For a larger recent chat cleanup, reply to the oldest message you want to include with `/clear`. Telegram generally limits bot deletions to messages younger than 48 hours. [Telegram deletion rules](https://core.telegram.org/bots/api#deletemessage)
 
-On the review screen, tap **Preferences** to filter by language or screening format, or to require seats together. **Any language** is the default. To filter, type the language as it appears on the listing. The seats-together option uses seat-map positions to find a contiguous group within the row. An aisle or gap breaks the group. The bot reports unknown when the source lacks the position data it needs.
+## How checks and alerts work
 
-Before entering a row, tap **Choose seat category**. The bot offers the category names published for the selected show or available sampled shows on that date. You can also type the name printed on the booking page, such as `Balcony` or `Lower Balcony`. Edit it later under **Change seats → Seat category**. A category can differ by theatre, screen, or showtime. **Any category** lets any one category qualify, and seats from duplicate rows or separate categories are counted separately. If a named category or row cannot be checked, the bot shows it as unverified.
-
-For a complex with several screens, tap **Choose screen** on the showtime or row prompt. The picker shows published screen names alongside sample times, languages and formats. Pick a screen or **All matching screens**. After selecting a category, tap **Browse rows** to pick a published label for that selection. Typing a screen or row works when its map is still pending. The review screen shows the booking region the bot will query, including canonical names such as **Vizag (Visakhapatnam)**.
-
-Under **Preferences → Alert types**, choose **Booking opens**, **My seats are available**, or **Both**. A **Price ceiling** sets the maximum published price in INR per seat for preferred and nearby seat alerts. The bot reports availability as unverified when the price needed to confirm a qualifying seat is missing. Published prices may exclude fees.
-
-Tap **Preferences → Nearby rows** to opt in to alternatives. Enter `H-K` or a list such as `H, I, K`. If the preferred row has too few suitable seats for a show, the bot can suggest up to three contiguous groups in those rows. It ranks groups by proximity to the preferred row, position within the row, then published total price. Use **Change seats** on a watch card to edit these settings. Send `Off` to disable nearby suggestions.
-
-At the date step, tap a date on the calendar or use the arrows to browse months. **Today** and **Tomorrow** use India Standard Time.
-
-At the showtime step, tap a published time from the selected cinema and date. The bot uses times from your configured availability feed when it has them. Times use the 24-hour clock in IST. Choose **Any showtime** to watch the whole date, or use **Pick a time** to choose an hour and minute when a time is missing.
-
-```text
-/watch
-/cancel
-/list
-/status 1
-/edit 1
-/pause 1
-/resume 1
-/stop 1
-/clear
-```
-
-Use the watch number from `/list`, or tap a watch button to open its status. **More watches** opens the next page. The status card has **Edit**, **Pause** and **Resume** buttons as applicable. Editing keeps the watch number. Pause stops checks and clears queued alerts for that watch. Resume schedules a fresh check. After you remove all your watches, the next watch starts at #1.
-
-Use `/clear` and confirm to delete eligible recent messages in your private chat. It includes messages the bot recorded and checks the latest 100 message IDs for earlier untracked messages in the same chat. To clear a larger recent range, reply to the oldest message you want to remove with `/clear`. Telegram gives bots a 48-hour deletion window. To delete the entire history for both sides, use **Clear History** in the Telegram app.
-
-The theatre picker uses [seats.movie](https://seats.movie/) for BookMyShow and [District](https://www.district.in/) for District. Showtime verification happens after you pick the date. If you typed the theatre, the bot can suggest a matching listing for you to confirm. For BookMyShow, the full subtitle after a colon can match when it belongs to just one movie at the selected cinema on that date. If the booking provider lists your theatre under a nearby city or spells the locality differently, tap **Search another region** and enter the provider’s spelling. The watch keeps the locality you originally entered. You can also paste a BookMyShow cinema or seat-selection link, a seats.movie cinema or show link, or a District movie link for that booking region. Add one watch per platform to track both.
-
-Use **Watch by name** if the public listing is missing or unavailable. Enter the title and theatre as they appear on the source. The bot checks for a unique listing as the directory updates and then checks the show and row. An absent listing appears as unconfirmed and never triggers a sold-out or availability alert. With a configured feed, use **Skip link** to send the selection straight to the feed.
-
-District’s public source checks the selected movie, region and date. The time picker combines published times across matching languages. Monitoring checks District’s eligible language listings so simultaneous sessions stay distinct. Exact-session watches can stop once the linked session is verified. District alerts link to the show’s booking page when the listing supplies the session details. With a configured availability feed, the link is optional.
-
-`/status` shows whether the source found the show, its booking and row statuses, the latest check, and the last verified result. If a check fails, the card labels previous showtimes as last known. Each watch ends when its selected showtime begins or, for **Any showtime**, at the end of the date in IST.
-
-BookMyShow and District watch cards report how many bookable shows have had their seat maps checked. Individual show entries include confirmed seat numbers and explain when a map, row, category, or price cannot be verified. The District browser reads the visible map without selecting seats or making bookings.
-
-The bot checks new watches immediately. For **Booking opens** and **Both** watches, it prioritizes unopened shows even when the show date is far away. By default it checks about every minute on public listings or every 15 seconds with a configured availability feed. Once the source confirms booking is open, the bot queues the Telegram alert for immediate delivery before checking the public seat maps. Real delivery time also depends on when the source publishes the listing, network conditions, and provider rate limits.
-
-The bot groups due watches by source page and reuses recent responses for up to 45 seconds. By default, District browser seat alerts and BookMyShow watches still waiting for suitable seats are checked about once a minute, even for distant shows. Each public seat check reads up to three matching seat maps and rotates through the remaining shows. Booking-only watches skip seat maps. The bot tracks each provider session separately, including sessions that share a start time. It alerts when a session first qualifies for your seat preferences and after a confirmed restock. Failed checks preserve the last confirmed state used to detect changes.
-
-Alerts expire when their show starts. After a delivery delay of more than two minutes, the bot waits for a fresh seat check before sending a seat alert. A failed recipient does not hold up other chats. Telegram rate limits can pause the entire delivery queue.
-
-The owner can send `/health` to see the most recent completed monitoring and delivery cycles, the pending alert count, and the oldest recorded alert age. A completed cycle can include a provider that reported an error. Use a watch’s status card to see its latest source result.
+- **Booking vs. seats.** A show can be bookable while its seat map, row, category, or price is still unverified. `/status` displays booking and seat availability separately. **Unconfirmed** means the source has yet to verify a matching show. **Unknown** means the bot could not verify the current result. After a failed booking check, previous showtimes can appear as **Last known showtimes**.
+- **Seat transitions.** When the source identifies individual sessions, the bot can alert when each session first matches your seat preferences and again after a verified shortage. A failed check preserves the last confirmed state. In **Both** mode, a single alert can cover booking and seat availability when both become known together.
+- **Timing.** A saved or resumed watch is scheduled for a check. While waiting to alert on booking opening, defaults are about 60 seconds on public listings and 15 seconds with a feed. Booking-only watches skip public seat maps. Seat checks can rotate across shows, and source refresh rates, outages, and rate limits affect delivery time.
+- **Expiry and delivery.** A watch for a specific showtime ends when it starts. An **Any showtime** watch runs until the end of the selected date in IST. Queued alerts for a specific show expire at its start time. Seat alerts delayed beyond two minutes require a fresh seat check.
+- **State.** The bot creates `data/watches.sqlite3` in the repository folder. Keep this file when moving or restarting the bot to preserve watches, drafts, registrations, and pending alerts.
 
 ## Invite beta users
 
-1. Activate the owner chat first with the private bot passphrase.
-2. Set `BOT_BETA_INVITE_CODE` in `.env` to a separate code of at least 16 characters and restart the bot. Leave this setting empty to disable new beta signups. Previously invited chats retain access.
-3. Send a tester the bot username and the invite code. They can sign up with `/start YOUR_BETA_INVITE_CODE` in a private chat.
+1. Activate the owner chat first.
+2. Set `BOT_BETA_INVITE_CODE` to a separate code of at least 16 characters in `.env`, then restart.
+3. Share the bot username and beta code with your testers. They send `/start YOUR_BETA_INVITE_CODE` in their own private chat.
 
-Each chat has its own watch numbers, drafts, alerts and chat clearing. The bot reuses recently fetched BookMyShow seat maps across matching watches and evaluates each chat's seat preferences separately. Run one bot process with a persistent SQLite database so all chats keep their watches and pending alerts across restarts.
+Each chat has its own watches, watch numbers, drafts, and alerts. Clear the beta code and restart to close new signups. Existing beta users retain access.
 
-## Connect a live availability feed
+## Configuration
 
-The bot can read an HTTPS feed for each platform. Set `BOOKMYSHOW_FEED_URL` or `DISTRICT_FEED_URL` to an endpoint you have access to. Set the corresponding `*_FEED_TOKEN` if the endpoint uses bearer authentication. The configured feed takes precedence over public pages and seat maps for that platform, and must use current data for the requested selection. This project includes the client and the contract below.
+Copy [.env.example](.env.example) to `.env` for a new installation. Environment variables override values from the file. Restart the bot after changing settings.
 
-With a District feed, watches set to **My seats are available** or **Both** check row availability every 15 seconds by default. `/status` shows confirmed seat labels. For a watch requesting one seat, the bot queues an alert when the feed first reports a qualifying seat and again when seats return after a confirmed shortage. `DISTRICT_SEAT_POLL_SECONDS` accepts 15–3600 seconds. Use an interval your feed supports.
+| Setting | Purpose | Default |
+| --- | --- | --- |
+| `TELEGRAM_BOT_TOKEN` | Token from BotFather. | Required |
+| `BOT_PASSPHRASE` | Owner activation passphrase of at least 16 characters. | Required |
+| `BOT_BETA_INVITE_CODE` | Optional beta signup code of at least 16 characters, separate from the owner passphrase. | Empty |
+| `DISTRICT_BROWSER` | Browser for public District seat maps. | `msedge` on Windows |
+| `BOOKING_POLL_SECONDS` | Interval while a watch is waiting for an opening alert. | `15` |
+| `POLL_SECONDS` | Base polling interval for other watches. Checks can slow down for distant shows. | `60` |
+| `DISTRICT_SEAT_POLL_SECONDS` | Interval for District seat checks with a feed or browser. | `15` |
+| `BOOKMYSHOW_FEED_URL`, `DISTRICT_FEED_URL` | Optional HTTPS endpoints for monitoring each platform. | Empty |
+| `BOOKMYSHOW_FEED_TOKEN`, `DISTRICT_FEED_TOKEN` | Optional bearer tokens for those endpoints. | Empty |
 
-The bot sends one GET request for a selection. Query parameters are `platform`, `movie`, `city`, `theatre`, `date`, `time`, `row`, and `count`. `city` contains the user’s locality. If the user selected a different booking region, the request also includes `booking_region`. Return `booking` as `waiting`, `open`, `sold_out`, or `unknown`, scoped to the selection. When `time=*`, return a future show on that date and prefer a show with enough seats in the requested row. For `open`, return a concrete `show_time` in `HH:MM` IST and either an `available_seats` array belonging to the requested row of that show or `null` if the row could not be checked. An empty array means the source checked the row and found zero seats.
+Polling settings accept 15–3600 seconds. Public monitoring uses a minimum interval of 60 seconds. Sources can ask the bot to wait longer after an HTTP 403 or 429 response.
 
-When `row=*`, return available seats across the show, subject to any requested category. Include `"row": "*"` in each open result to confirm that scope. For a request with `adjacent=true`, each group must come from a single row and an uninterrupted block of seats.
+## Troubleshooting
 
-If a watch sets preferences, the request includes `language`, `format` or `adjacent=true` as applicable. For a filtered watch, include the actual `language` and `format` needed to verify the match. For adjacent seats, include `adjacent_groups` as an array of contiguous groups of available seat labels. Split groups at aisles or unavailable seats. Supply an empty array when the feed checked the seat positions and found no available seats.
+| What you see | What to check |
+| --- | --- |
+| The bot exits with a token error. | Confirm the token from BotFather is in `TELEGRAM_BOT_TOKEN`. Check whether an environment variable overrides your `.env`. |
+| Telegram returns HTTP 409. | Stop any other polling process using the same token and check whether a webhook is configured for that bot. |
+| The show is **Unconfirmed**. | Check the movie title, theatre, date, and booking region. For BookMyShow, look for the exact show on seats.movie. For District, check the public movie listing for that region. |
+| Booking is open but seats are **Unknown**. | Check the note on `/status` for a missing map, row, category, or price. For public District seat checks, verify that Playwright and the configured browser are installed. |
+| An alert is late or missing. | Check that the watch is active and the alert type matches what you expect. Use `/status` to see the most recent source result and, as owner, `/health` to check worker activity and the queue. A completed worker cycle can include a source error. |
 
-The request can include `movie_ids` as a comma-separated list, `cinema_id`, and `session_id`. When a watch pins a session, confirm its `session_id` in any `open` or `sold_out` response. A feed can also return a `shows` array of individual results with distinct `session_id` values and concrete `show_time` values for per-session monitoring. The single-show response still works.
+## Availability feeds
 
-For a waiting show, `booking_opens_at` may contain the provider’s announced opening timestamp in ISO 8601 with a time zone. The poller prioritizes the watch as that time approaches.
+If you have an availability service, set `BOOKMYSHOW_FEED_URL` or `DISTRICT_FEED_URL` to its HTTPS endpoint. Give the endpoint URL without embedded credentials, a query string, or a fragment. Set the corresponding `*_FEED_TOKEN` for bearer authentication if your service requires it. The feed supplies monitoring data for that platform. If a feed check fails, the bot reports the result as unknown and retries the feed. The guided setup can still use public directories to help identify listings.
 
-When the request includes `nearby_rows`, return `nearby_groups` if the feed inspected alternate rows. Each entry contains `row` and a verified contiguous `seats` array of the requested size. It may include `row_distance`, `center_distance`, and `price` in INR for the whole group. Use an empty array for a confirmed shortage and omit the field when nearby rows could not be verified.
+### Request
 
-When the request includes `seat_category`, return the verified `seat_category` name with the row inventory. Each nearby group can supply its own `seat_category`. If a response lists multiple categories, the primary row inventory must identify the one it belongs to. Names should come from the selected show, since categories can differ between screens. For `include_categories=true`, supply the published names as `seat_categories` on the response or individual shows.
+The bot sends an HTTPS `GET` with these query parameters.
 
-When the request includes `screen`, echo the verified `screen` on each matching show. For `include_rows=true`, return `seat_rows` as the published row labels for the requested screen and category, and identify the screen and category in the result when requested. For `max_seat_price`, supply `seat_prices` as a map from seat label to published INR price, or `seat_price` when all returned seats have the same price. Use the same fields within nearby groups if they should qualify under a price ceiling.
+| When | Parameters |
+| --- | --- |
+| Every request | `platform` (`bms` or `district`), `movie`, `city`, `theatre`, `date` (`YYYY-MM-DD`), `time` (`HH:MM` IST or `*`), `row` (row label or `*`), and `count` |
+| Different booking region | `booking_region`. The `city` field still contains the user's locality. |
+| Known provider IDs | `movie_ids` as a comma-separated list, `cinema_id`, and `session_id` when available |
+| Watch preferences | `language`, `format`, `screen`, `seat_category`, `max_seat_price` in INR, `adjacent=true`, or comma-separated `nearby_rows`, as applicable |
+| Setup pickers | `include_categories=true` or `include_rows=true` when the bot requests published category or row names |
+
+### Response
+
+Return a JSON object scoped to the requested movie, theatre, and date. `booking` is one of `waiting`, `open`, `sold_out`, or `unknown`. An `open` result requires a future `show_time` in `HH:MM` IST. Match the requested time when one is given. For `time=*`, return either one future show or the individual sessions matched by the request.
+
+An example open result for two seats in row J at 19:30 follows.
 
 ```json
 {
   "booking": "open",
   "show_time": "19:30",
-  "language": "Telugu",
-  "format": "IMAX 3D",
-  "available_seats": ["J8", "J9"],
-  "adjacent_groups": [["J8", "J9"]],
-  "booking_url": "https://in.bookmyshow.com/"
+  "session_id": "show-1930",
+  "available_seats": ["J8", "J9"]
 }
 ```
 
-`booking_url` is optional and must point to the selected platform. A request failure is surfaced as unknown and retried. `BOOKING_POLL_SECONDS` sets the interval for opening alerts while a show is unconfirmed or waiting. `POLL_SECONDS` sets the regular interval for other checks. Both accept 15–3600 seconds. Public pages have a 60-second minimum. The bot pauses requests to a source after HTTP 403 or 429, honoring a longer `Retry-After` value in seconds.
+| Case | Response fields |
+| --- | --- |
+| Seat inventory | `available_seats` contains verified available seat labels for the requested row, `[]` for a checked row with zero seats, or `null` when inventory is unverified. For an all-row request, include `"row": "*"` in each open result. |
+| Multiple sessions | Return a `shows` array of up to 200 individual result objects. Each item includes its own `booking`, concrete `show_time`, and distinct `session_id`. An empty `shows` array can use top-level `booking` set to `waiting` or `unknown`. |
+| Exact session and show filters | For `open` or `sold_out`, echo the requested `session_id` when present. Include the actual `language`, `format`, and `screen` when the watch filters by them. |
+| Adjacent seats | For `adjacent=true`, include `adjacent_groups` as arrays of labels also present in `available_seats`. Each group stays in one row and splits at aisles or gaps. Use `[]` when positions were checked and yielded no groups. |
+| Seat category and pickers | Echo the verified `seat_category` for category-filtered inventory. For `include_categories=true`, return names in `seat_categories`. For `include_rows=true`, return labels in `seat_rows` for the requested category and screen. With `shows`, put each show's row labels in that item. |
+| Price ceiling | Supply per-seat INR prices in `seat_prices` keyed by seat label, or `seat_price` if all seats in that result share the same price. |
+| Nearby rows | Return `nearby_groups` with entries containing a `row` and a contiguous `seats` array of exactly `count` labels. Optional fields include `seat_category`, `row_distance`, `center_distance`, and `price` in INR for the group. For a price ceiling, provide `seat_prices` or `seat_price` on the group. Use `[]` after checking and finding no groups. Omit the field if nearby rows could not be checked. |
+| Opening schedule or booking link | For `waiting`, `booking_opens_at` is an optional ISO 8601 timestamp with a timezone offset. `booking_url` is an optional HTTPS link on the selected booking platform. |
 
-## Repository layout
+## Repository and tests
 
 ```text
 bot.py               Command-line launcher
@@ -130,10 +206,10 @@ bms_bot/             Bot runtime, Telegram views, and watch setup
 tests/               Automated tests
 ```
 
-## Verify locally
+Run the test suite from the repository root.
 
 ```powershell
 python -m unittest -v
 ```
 
-The tests cover listing filters, seat-map rotation and caching, aisle handling, restock alerts, watch editing, beta chat isolation, and retrying saved alerts after a Telegram failure. They use representative source responses and simulated Telegram delivery.
+The tests use simulated Telegram responses and representative provider data. They cover watch setup, filters, session and seat alerts, retries, and worker recovery. See the [MIT license](LICENSE).
