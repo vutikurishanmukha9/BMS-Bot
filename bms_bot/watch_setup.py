@@ -1,8 +1,8 @@
 import re
 from datetime import date, datetime, timedelta
 
-from bookmyshow import cinema_link
-from ticket_sources import ANY_ROW, IST, PLATFORMS, Selection, district_movie_link, match_key, official_link
+from .providers.bookmyshow import cinema_link
+from .providers.ticket_sources import ANY_ROW, IST, PLATFORMS, Selection, district_movie_link, match_key, official_link
 
 
 WATCH_FIELDS = ('platform', 'movie', 'city', 'theatre', 'date', 'url', 'time', 'row', 'count')

@@ -4,8 +4,8 @@ from datetime import date, datetime, timedelta
 from hashlib import sha256
 from html import escape
 
-from ticket_sources import ANY_ROW, IST, PLATFORMS, Selection, city_slug, district_seat_link, match_key, official_link
-from watch_setup import ANY_SEAT_LABEL, WATCH_FIELDS, next_watch_field, time_in_future, watch_choices, watch_edit_choices
+from .providers.ticket_sources import ANY_ROW, IST, PLATFORMS, Selection, city_slug, district_seat_link, match_key, official_link
+from .watch_setup import ANY_SEAT_LABEL, WATCH_FIELDS, next_watch_field, time_in_future, watch_choices, watch_edit_choices
 
 
 @dataclass(frozen=True)

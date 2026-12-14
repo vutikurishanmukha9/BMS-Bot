@@ -121,6 +121,15 @@ When the request includes `screen`, echo the verified `screen` on each matching 
 
 `booking_url` is optional and must point to the selected platform. A request failure is surfaced as unknown and retried. `BOOKING_POLL_SECONDS` sets the interval for opening alerts while a show is unconfirmed or waiting. `POLL_SECONDS` sets the regular interval for other checks. Both accept 15–3600 seconds. Public pages have a 60-second minimum. The bot pauses requests to a source after HTTP 403 or 429, honoring a longer `Retry-After` value in seconds.
 
+## Repository layout
+
+```text
+bot.py               Command-line launcher
+bms_bot/             Bot runtime, Telegram views, and watch setup
+  providers/         BookMyShow, District, and shared source code
+tests/               Automated tests
+```
+
 ## Verify locally
 
 ```powershell

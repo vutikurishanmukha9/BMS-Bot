@@ -6,8 +6,8 @@ from functools import lru_cache
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
 
-from bookmyshow import SEATS_SITE, PublishedData, bookmyshow_city_matches, cinema_link
-from ticket_sources import (DISTRICT_MOVIE, DISTRICT_SITE, DISTRICT_VARIANT, ListingData, SourceError,
+from .bookmyshow import SEATS_SITE, PublishedData, bookmyshow_city_matches, cinema_link
+from .ticket_sources import (DISTRICT_MOVIE, DISTRICT_SITE, DISTRICT_VARIANT, ListingData, SourceError,
                             city_slug, district_movie_link, district_page_data, json_field, match_key,
                             official_link, read_url, same_region)
 

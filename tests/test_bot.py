@@ -10,20 +10,24 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
-from bookmyshow import (PublicSnapshots, bookmyshow_showtime_options, bookmyshow_showtimes, categorized_row_inventory, check_bookmyshow, nearby_seats,
-                        row_inventory)
-from bot import (
+from bms_bot import runtime, telegram_views
+from bms_bot.providers import bookmyshow, district_seats, listing_lookup, ticket_sources
+from bms_bot.providers.bookmyshow import (
+    PublicSnapshots, bookmyshow_showtime_options, bookmyshow_showtimes, categorized_row_inventory, check_bookmyshow,
+    nearby_seats, row_inventory,
+)
+from bms_bot.providers.district_seats import DistrictSeatMaps, is_selected_show, parse_layout
+from bms_bot.providers.listing_lookup import Listing, district_theatre_listings, listing_directory
+from bms_bot.providers.ticket_sources import (
+    ANY_ROW, IST, Availability, DistrictPages, SeatGroup, Selection, ShowAvailability, ShowtimeOptions, ShowtimeSlot,
+    SourceError, check_district, check_feed, city_slug, district_availability, district_showtimes, match_key,
+)
+from bms_bot.runtime import (
     Monitor, Telegram, TelegramError, clear_chat_messages, database, handle_command, handle_manage_callback,
     handle_update, handle_watch_callback, initialize, main, parse_watch, receive, remember_chat_message, run_supervised,
     save_result, watch_status,
 )
-from district_seats import DistrictSeatMaps, is_selected_show, parse_layout
-from listing_lookup import Listing, district_theatre_listings, listing_directory
-from telegram_views import ListingRequest, availability_message, watch_question
-from ticket_sources import (
-    ANY_ROW, IST, Availability, DistrictPages, SeatGroup, Selection, ShowAvailability, ShowtimeOptions, ShowtimeSlot, SourceError, check_district, check_feed, city_slug,
-    district_availability, district_showtimes, match_key,
-)
+from bms_bot.telegram_views import ListingRequest, availability_message, watch_question
 
 
 NOW = datetime(2026, 12, 13, 10, tzinfo=IST)
@@ -92,7 +96,7 @@ class SourceTests(unittest.TestCase):
     def test_feed_confirms_any_row_scope_before_using_its_seat_inventory(self):
         selection = replace(SELECTION, row=ANY_ROW)
         response = {'booking': 'open', 'show_time': selection.time, 'available_seats': ['F10', 'G10']}
-        with patch('ticket_sources.read_url', side_effect=lambda *_: json.dumps(response).encode()) as read:
+        with patch.object(ticket_sources, 'read_url', side_effect=lambda *_: json.dumps(response).encode()) as read:
             limited = check_feed(selection, 'https://example.com/check', '', NOW)
             self.assertEqual((limited.booking, limited.row), ('open', 'unknown'))
             self.assertEqual(parse_qs(urlsplit(read.call_args.args[0]).query)['row'], [ANY_ROW])
@@ -137,7 +141,7 @@ class SourceTests(unittest.TestCase):
         listing = {'venue': {'venue_code': 'EXAM', 'name': selection.theatre, 'source': 'bookmyshow'},
                    'date_code': '20261217', 'events': [event]}
         key = '/api/venues/EXAM/showtimes?city=vizag&date=20261217'
-        with patch('bookmyshow.read_url', return_value=seats_page(key, listing, 'vizag-visakhapatnam')):
+        with patch.object(bookmyshow, 'read_url', return_value=seats_page(key, listing, 'vizag-visakhapatnam')):
             options = bookmyshow_showtime_options(selection, NOW)
             self.assertEqual(options.times, ('08:00',))
             self.assertEqual([(item.screen, item.language) for item in options.sessions],
@@ -164,7 +168,7 @@ class SourceTests(unittest.TestCase):
                     'available_seats': ['J1', 'J2', 'J3'], 'adjacent_groups': [['J1', 'J2', 'J3']],
                     'seat_prices': {'J1': 150, 'J2': 280, 'J3': 150}, 'seat_rows': ['J', 'K']}
         scope = replace(scope, screen='Ramadevi 4K')
-        with patch('ticket_sources.read_url', return_value=json.dumps(response)) as read:
+        with patch.object(ticket_sources, 'read_url', return_value=json.dumps(response)) as read:
             result = check_feed(scope, 'https://example.com/check', '', NOW, include_rows=True)
             self.assertEqual((result.row, result.seat_rows), ('unavailable', ('J', 'K')))
             self.assertIn('max_seat_price=200', read.call_args.args[0])
@@ -177,7 +181,7 @@ class SourceTests(unittest.TestCase):
         self.assertNotEqual(match_key('কাল'), match_key('কুল'))
         locality = city_slug('district', 'ରେମୁଣା')
         self.assertEqual(locality, 'ରେମୁଣା')
-        with patch('listing_lookup.read_url', side_effect=SourceError('Missing page', status=404)) as read:
+        with patch.object(listing_lookup, 'read_url', side_effect=SourceError('Missing page', status=404)) as read:
             self.assertEqual(listing_directory('district', locality, -1), ())
         url, content_type = read.call_args.args
         self.assertIn('/movies/%E0%AC', url)
@@ -225,7 +229,7 @@ class SourceTests(unittest.TestCase):
         selection = replace(SELECTION, seat_category='Balcony')
         payload = {'booking': 'open', 'show_time': '19:30', 'available_seats': ['J1', 'J2'],
                    'seat_categories': ['Balcony', 'Lower Balcony']}
-        with patch('ticket_sources.read_url', return_value=json.dumps(payload)) as read:
+        with patch.object(ticket_sources, 'read_url', return_value=json.dumps(payload)) as read:
             result = check_feed(selection, 'https://example.com/check', '', NOW, include_categories=True)
             self.assertEqual((result.booking, result.row, result.seat_categories), ('open', 'unknown', ('Balcony', 'Lower Balcony')))
             self.assertIn('seat_category=Balcony', read.call_args.args[0])
@@ -241,7 +245,7 @@ class SourceTests(unittest.TestCase):
         payload = {'booking': 'open', 'show_time': '19:30', 'session_id': 'linked-123', 'available_seats': [],
                    'nearby_groups': [{'row': 'I', 'seats': ['I3', 'I4'], 'price': 400, 'center_distance': 2},
                                      {'row': 'K', 'seats': ['K9', 'K10'], 'price': 250}]}
-        with patch('ticket_sources.read_url', return_value=json.dumps(payload)) as read:
+        with patch.object(ticket_sources, 'read_url', return_value=json.dumps(payload)) as read:
             result = check_feed(selection, 'https://example.com/check', '', NOW)
             self.assertEqual((result.row, result.alternatives[0]), ('unavailable', SeatGroup('I', ('I3', 'I4'), 400)))
             self.assertEqual(result.shows[0].key, 'linked-123')
@@ -254,7 +258,7 @@ class SourceTests(unittest.TestCase):
         first = {'booking': 'open', 'show_time': '19:30', 'session_id': 'flat', 'language': 'Hindi',
                  'format': '2D', 'available_seats': []}
         second = dict(first, session_id='imax', format='IMAX', available_seats=['J1', 'J2'])
-        with patch('ticket_sources.read_url', return_value=json.dumps({'shows': [first, second]})) as read:
+        with patch.object(ticket_sources, 'read_url', return_value=json.dumps({'shows': [first, second]})) as read:
             result = check_feed(SELECTION, 'https://example.com/check', '', NOW)
             self.assertEqual((result.format, result.row), ('IMAX', 'available'))
             self.assertEqual({show.key for show in result.shows}, {'flat', 'imax'})
@@ -299,7 +303,7 @@ class SourceTests(unittest.TestCase):
                       'rows': [{'label': 'J', 'seats': [{'label': 'J1', 'status': 'available', 'sellable': True, 'column': 3}]}]}
             return seats_page(layout_key.format(session=session), layout)
 
-        with patch('bookmyshow.read_url', side_effect=public_page) as read:
+        with patch.object(bookmyshow, 'read_url', side_effect=public_page) as read:
             cache = PublicSnapshots()
             first, _ = check_bookmyshow(selection, NOW, 0, cache=cache)
             self.assertEqual(first.row, 'unknown')
@@ -318,7 +322,7 @@ class SourceTests(unittest.TestCase):
         selection = replace(SELECTION, city='Village Example', booking_region='Hyderabad',
                             adjacent=True, language='Telugu', format='3D')
         result = {'booking': 'open', 'show_time': '19:30', 'available_seats': ['J1', 'J2'], 'language': 'Telugu', 'format': 'IMAX 3D'}
-        with patch('ticket_sources.read_url') as read:
+        with patch.object(ticket_sources, 'read_url') as read:
             read.return_value = json.dumps(result)
             self.assertEqual(check_feed(selection, 'https://example.com/check', '', NOW).row, 'unknown')
             read.return_value = json.dumps({**result, 'adjacent_groups': [['J1', 'J2']]})
@@ -338,11 +342,11 @@ class SourceTests(unittest.TestCase):
         listing = {'venue': {'venue_code': 'EXAM', 'name': 'Example Cinema', 'source': 'bookmyshow'},
                    'date_code': '20261217', 'events': [{'title': 'Example', 'variants': [{'event_code': 'ET1', 'shows': [
                        {'session_id': '123', 'show_datetime': f'{DATE}T19:30:00+05:30'}]}]}]}
-        with patch('bookmyshow.read_url', return_value=seats_page(key, listing, 'rajamahendravaram-rajahmundry')):
+        with patch.object(bookmyshow, 'read_url', return_value=seats_page(key, listing, 'rajamahendravaram-rajahmundry')):
             self.assertEqual(bookmyshow_showtimes(selection, NOW), ('19:30',))
             village = replace(selection, city='Village Example', booking_region='Rajamahendravaram')
             self.assertEqual(bookmyshow_showtimes(village, NOW), ('19:30',))
-        with patch('bookmyshow.read_url', return_value=seats_page(key, listing, 'kakinada')):
+        with patch.object(bookmyshow, 'read_url', return_value=seats_page(key, listing, 'kakinada')):
             with self.assertRaisesRegex(SourceError, 'different city or date'):
                 bookmyshow_showtimes(selection, NOW)
 
@@ -354,9 +358,9 @@ class SourceTests(unittest.TestCase):
         listing = {'venue': {'venue_code': 'EXAM', 'name': 'Example Cinema', 'source': 'bookmyshow'},
                    'date_code': '20261217', 'events': [{'title': 'Example', 'variants': [{'event_code': 'ET1', 'shows': [
                        {'session_id': '123', 'show_datetime': f'{DATE}T19:30:00+05:30'}]}]}]}
-        with patch('bookmyshow.read_url', return_value=seats_page(key, listing, 'vizag-visakhapatnam')):
+        with patch.object(bookmyshow, 'read_url', return_value=seats_page(key, listing, 'vizag-visakhapatnam')):
             self.assertEqual(bookmyshow_showtimes(selection, NOW), ('19:30',))
-        with patch('bookmyshow.read_url', return_value=seats_page(key, listing, 'vizag-visakhapatnam', '20261218')):
+        with patch.object(bookmyshow, 'read_url', return_value=seats_page(key, listing, 'vizag-visakhapatnam', '20261218')):
             with self.assertRaisesRegex(SourceError, 'different city or date'):
                 bookmyshow_showtimes(selection, NOW)
 
@@ -373,7 +377,7 @@ class SourceTests(unittest.TestCase):
         avengers = event('Avengers: Doomsday', '19:30', 1)
         listing = {'venue': {'venue_code': 'EXAM', 'name': 'Example Cinema', 'source': 'bookmyshow'},
                    'date_code': '20261217', 'events': [avengers]}
-        with patch('bookmyshow.read_url', return_value=seats_page(listing_key, listing)) as read:
+        with patch.object(bookmyshow, 'read_url', return_value=seats_page(listing_key, listing)) as read:
             self.assertEqual(bookmyshow_showtimes(selection, NOW), ('19:30',))
             availability, _ = check_bookmyshow(selection, NOW, 0)
             self.assertEqual((availability.booking, availability.show), ('open', '19:30'))
@@ -394,20 +398,20 @@ class SourceTests(unittest.TestCase):
                         district_script(start=f'{DATE}T14:35:00Z'),
                         district_script(start='2026-12-18T19:30:00+05:30'),
                         district_script(start=f'{DATE}T21:00:00+05:30', theatre={'name': 'Another Cinema'})))
-        with patch('ticket_sources.read_url', return_value=html.encode()):
+        with patch.object(ticket_sources, 'read_url', return_value=html.encode()):
             self.assertEqual(district_showtimes(district, NOW), ('19:30', '20:05'))
             self.assertEqual(district_showtimes(replace(district, movie='Another Movie'), NOW), ())
 
-        bookmyshow = replace(district, platform='bms', url='https://seats.movie/hyderabad/cinemas/example-cinema-exam')
+        bms_selection = replace(district, platform='bms', url='https://seats.movie/hyderabad/cinemas/example-cinema-exam')
         dates = (f'{DATE}T19:30:00+05:30', f'{DATE}T14:35:00Z', '2026-12-18T19:30:00+05:30')
         shows = [{'session_id': str(index), 'show_datetime': starts} for index, starts in enumerate(dates)]
         listing = {'venue': {'venue_code': 'EXAM', 'name': 'Example Cinema', 'source': 'bookmyshow'},
                    'date_code': '20261217', 'events': [{'title': 'Example', 'variants': [{'event_code': 'ET1', 'shows': shows}]}]}
         payload = seats_page('/api/venues/EXAM/showtimes?city=hyderabad&date=20261217', listing)
-        with patch('bookmyshow.read_url', return_value=payload) as read:
-            self.assertEqual(bookmyshow_showtimes(bookmyshow, NOW), ('19:30', '20:05'))
+        with patch.object(bookmyshow, 'read_url', return_value=payload) as read:
+            self.assertEqual(bookmyshow_showtimes(bms_selection, NOW), ('19:30', '20:05'))
             self.assertEqual(read.call_count, 1)
-            self.assertEqual(bookmyshow_showtimes(replace(bookmyshow, theatre='Another Cinema'), NOW), ())
+            self.assertEqual(bookmyshow_showtimes(replace(bms_selection, theatre='Another Cinema'), NOW), ())
 
     def test_bookmyshow_only_counts_sellable_seats_in_the_matched_row(self):
         selection = replace(SELECTION, platform='bms', url='https://seats.movie/hyderabad/cinemas/example-cinema-exam')
@@ -425,7 +429,7 @@ class SourceTests(unittest.TestCase):
                                                {'label': 'J3', 'sellable': True, 'status': 'available'}]},
                       {'label': 'K', 'seats': [{'label': 'K1', 'sellable': True, 'status': 'available'}]},
                   ]}
-        with patch('bookmyshow.read_url') as read:
+        with patch.object(bookmyshow, 'read_url') as read:
             read.side_effect = [seats_page(listing_key, listing), seats_page(layout_key, layout)]
             result, _ = check_bookmyshow(selection, NOW, 0)
             self.assertEqual((result.booking, result.row, result.seats), ('open', 'available', ('J1', 'J3')))
@@ -483,7 +487,7 @@ class SourceTests(unittest.TestCase):
                 self.assertEqual(opening.call_args.args[0].language, 'English')
             return pages[url]
 
-        with patch('ticket_sources.read_url', side_effect=public_page) as read:
+        with patch.object(ticket_sources, 'read_url', side_effect=public_page) as read:
             any_show = replace(SELECTION, time='*')
             open_english = check_district(any_show, NOW, cache=cache, on_opening=opening)
             self.assertEqual((open_english.booking, open_english.language), ('open', 'English'))
@@ -511,12 +515,12 @@ class SourceTests(unittest.TestCase):
                             'url': 'https://www.district.in/movies/seat-layout/Eng1?encsessionid=a-42'}}
         english = district_page(active='Eng1', sessions=[session], schema=[stale])
         wrong_city = district_page(active='Hin2', sessions=[session], city='mumbai')
-        with patch('ticket_sources.read_url', side_effect=[english, wrong_city]) as read:
+        with patch.object(ticket_sources, 'read_url', side_effect=[english, wrong_city]) as read:
             result = check_district(SELECTION, NOW)
             self.assertEqual(result.booking, 'unconfirmed')
             self.assertEqual([show.booking for show in result.shows], ['sold_out'])
             self.assertEqual(read.call_count, 2)
-        with patch('ticket_sources.read_url', return_value=english) as read:
+        with patch.object(ticket_sources, 'read_url', return_value=english) as read:
             result = check_district(replace(SELECTION, language='English'), NOW)
             self.assertEqual(result.booking, 'sold_out')
             read.assert_called_once()
@@ -524,13 +528,13 @@ class SourceTests(unittest.TestCase):
     def test_district_falls_back_for_a_missing_date_route_and_respects_throttling(self):
         dated = f'{DISTRICT_URL}?fromdate={DATE}'
         missing = SourceError('Missing dated listing', status=404)
-        with patch('ticket_sources.read_url', side_effect=[missing, district_script().encode()]) as read:
+        with patch.object(ticket_sources, 'read_url', side_effect=[missing, district_script().encode()]) as read:
             self.assertEqual(check_district(SELECTION, NOW).booking, 'open')
             self.assertEqual([call.args[0] for call in read.call_args_list], [dated, DISTRICT_URL])
 
         throttled = SourceError('Rate limited', 300, status=429)
         cache = DistrictPages()
-        with patch('ticket_sources.read_url', side_effect=throttled) as read:
+        with patch.object(ticket_sources, 'read_url', side_effect=throttled) as read:
             with self.assertRaisesRegex(SourceError, 'Rate limited'):
                 check_district(SELECTION, NOW, cache=cache)
             with self.assertRaisesRegex(SourceError, 'asked the bot to wait'):
@@ -538,7 +542,7 @@ class SourceTests(unittest.TestCase):
             read.assert_called_once_with(dated, 'text/html')
 
     def test_feed_distinguishes_missing_row_from_an_empty_row(self):
-        with patch('ticket_sources.read_url') as read:
+        with patch.object(ticket_sources, 'read_url') as read:
             for inventory, expected in ((None, 'unknown'), ([], 'unavailable'), (['J1', 'j1'], 'unavailable'), (['J1', 'J2'], 'available')):
                 read.return_value = json.dumps({'booking': 'open', 'show_time': '19:30', 'available_seats': inventory})
                 result = check_feed(SELECTION, 'https://example.com/check', 'feed-key', NOW)
@@ -557,7 +561,7 @@ class NotificationTests(unittest.TestCase):
     def test_delivery_failure_isolated_and_transient_retry_survives_restart(self):
         for error_code in (403, 'connection'):
             with self.subTest(error=error_code), tempfile.TemporaryDirectory() as folder, \
-                    patch('bot.datetime', wraps=datetime) as clock:
+                    patch.object(runtime, 'datetime', wraps=datetime) as clock:
                 path = Path(folder) / 'test.db'
                 initialize(path)
                 with database(path) as db:
@@ -616,7 +620,7 @@ class NotificationTests(unittest.TestCase):
             self.assertEqual([show['key'] for show in json.loads(alerts[1]['details'])['shows']], ['late', 'night'])
 
     def test_delivery_removes_started_sessions_from_any_showtime_alerts(self):
-        with tempfile.TemporaryDirectory() as folder, patch('bot.datetime', wraps=datetime) as clock:
+        with tempfile.TemporaryDirectory() as folder, patch.object(runtime, 'datetime', wraps=datetime) as clock:
             path = Path(folder) / 'test.db'
             initialize(path)
             selection = replace(SELECTION, date=NOW.date().isoformat(), time='*', alert_mode='booking')
@@ -639,7 +643,7 @@ class NotificationTests(unittest.TestCase):
                 self.assertEqual(db.execute('SELECT count(*) FROM alerts').fetchone()[0], 0)
 
     def test_delayed_seat_alert_waits_for_a_fresh_check_and_uses_current_seats(self):
-        with tempfile.TemporaryDirectory() as folder, patch('bot.datetime', wraps=datetime) as clock:
+        with tempfile.TemporaryDirectory() as folder, patch.object(runtime, 'datetime', wraps=datetime) as clock:
             path = Path(folder) / 'test.db'
             initialize(path)
             selection = replace(SELECTION, alert_mode='seats')
@@ -667,7 +671,7 @@ class NotificationTests(unittest.TestCase):
             self.assertNotIn('J1, J2', telegram.send.call_args.args[1].text)
 
     def test_delayed_seat_alert_is_discarded_after_a_confirmed_shortage(self):
-        with tempfile.TemporaryDirectory() as folder, patch('bot.datetime', wraps=datetime) as clock:
+        with tempfile.TemporaryDirectory() as folder, patch.object(runtime, 'datetime', wraps=datetime) as clock:
             path = Path(folder) / 'test.db'
             initialize(path)
             selection = replace(SELECTION, alert_mode='seats')
@@ -697,8 +701,8 @@ class NotificationTests(unittest.TestCase):
             maps = Mock()
             monitor = Monitor(path, Mock(), {}, 60, threading.Event(), threading.Event(), district_seat_maps=maps)
             result = Availability('open', show='19:30', shows=(ShowAvailability('show', '19:30', 'open'),))
-            with patch('bot.check_district', return_value=result), \
-                    patch('bot.check_bookmyshow', return_value=(result, 0)) as cinema:
+            with patch.object(runtime, 'check_district', return_value=result), \
+                    patch.object(runtime, 'check_bookmyshow', return_value=(result, 0)) as cinema:
                 self.assertFalse(monitor.check(1, district, defer_seats=True))
                 self.assertFalse(monitor.check(2, bms, defer_seats=True))
             maps.check.assert_not_called()
@@ -796,8 +800,8 @@ class NotificationTests(unittest.TestCase):
             monitor = Monitor(path, telegram, {'district': ('https://example.com/check', '')}, 60,
                               threading.Event(), threading.Event())
             opened = Availability('open', show='19:30', url=DISTRICT_URL)
-            with patch('bot.check_feed', side_effect=[Availability('waiting'), opened, opened]) as feed, \
-                    patch('bot.monotonic', return_value=100) as tick:
+            with patch.object(runtime, 'check_feed', side_effect=[Availability('waiting'), opened, opened]) as feed, \
+                    patch.object(runtime, 'monotonic', return_value=100) as tick:
                 monitor.check(1, selection)
                 self.assertFalse(monitor.alert_ready.is_set())
                 tick.return_value = 114
@@ -833,8 +837,8 @@ class NotificationTests(unittest.TestCase):
                 self.assertEqual(params['screen'], ['SCREEN 2'])
                 return json.dumps(response).encode()
 
-            with patch('ticket_sources.read_url', side_effect=read_feed) as feed, \
-                    patch('bot.monotonic', return_value=100) as tick:
+            with patch.object(ticket_sources, 'read_url', side_effect=read_feed) as feed, \
+                    patch.object(runtime, 'monotonic', return_value=100) as tick:
                 monitor.check(1, selection)
                 self.assertFalse(monitor.alert_ready.is_set())
                 response['available_seats'] = ['G11']
@@ -876,10 +880,10 @@ class NotificationTests(unittest.TestCase):
             monitor = Monitor(path, telegram, {}, 60, threading.Event(), threading.Event(), district_seat_maps=reader)
             check_time = datetime.now(IST)
             snapshots = [(unavailable, check_time), (available, check_time + timedelta(seconds=1))]
-            with patch('bot.check_district', return_value=listing), \
+            with patch.object(runtime, 'check_district', return_value=listing), \
                     patch.object(reader, 'read_page', side_effect=snapshots) as browser, \
-                    patch('bot.monotonic', return_value=100) as tick, \
-                    patch('district_seats.monotonic', side_effect=lambda: tick.return_value):
+                    patch.object(runtime, 'monotonic', return_value=100) as tick, \
+                    patch.object(district_seats, 'monotonic', side_effect=lambda: tick.return_value):
                 monitor.check(1, selection)
                 self.assertFalse(monitor.alert_ready.is_set())
                 tick.return_value = 159
@@ -932,8 +936,8 @@ class NotificationTests(unittest.TestCase):
             worker = threading.Thread(target=monitor.run_delivery, daemon=True)
             worker.start()
             try:
-                with patch('bookmyshow.cinema_listing', return_value=('20990101', listing)), \
-                        patch('bookmyshow.available_row', side_effect=read_seats) as layouts:
+                with patch.object(bookmyshow, 'cinema_listing', return_value=('20990101', listing)), \
+                        patch.object(bookmyshow, 'available_row', side_effect=read_seats) as layouts:
                     monitor.run()
                 self.assertEqual(layouts.call_count, 2)
                 with database(path) as db:
@@ -1027,7 +1031,7 @@ class NotificationTests(unittest.TestCase):
             record(12, available)
 
             telegram = Mock()
-            with patch('bot.datetime', wraps=datetime) as clock:
+            with patch.object(runtime, 'datetime', wraps=datetime) as clock:
                 clock.now.return_value = NOW + timedelta(minutes=12)
                 Monitor(path, telegram, {}, 60, threading.Event(), threading.Event()).deliver()
             sent = [call.args[1].text for call in telegram.send.call_args_list]
@@ -1098,7 +1102,7 @@ class NotificationTests(unittest.TestCase):
             restarted = Monitor(path, telegram, feeds, 60, wake, shutdown)
             restarted.deliver()
             telegram.send.assert_not_called()
-            with patch('bot.datetime', wraps=datetime) as clock:
+            with patch.object(runtime, 'datetime', wraps=datetime) as clock:
                 clock.now.return_value = now + timedelta(seconds=30)
                 restarted.deliver()
             sent = [call.args[1] for call in telegram.send.call_args_list]
@@ -1112,8 +1116,8 @@ class NotificationTests(unittest.TestCase):
 
 class RuntimeTests(unittest.TestCase):
     def test_supervisor_restarts_a_failed_child_and_returns_its_final_exit_status(self):
-        with tempfile.TemporaryDirectory() as folder, patch('bot.sleep') as wait, self.assertLogs(level='WARNING'):
-            script = Path(folder) / 'fake_bot.py'
+        with tempfile.TemporaryDirectory() as folder, patch.object(runtime, 'sleep') as wait, self.assertLogs(level='WARNING'):
+            script = Path(folder) / 'bot.py'
             script.write_text(
                 'from pathlib import Path\n'
                 'marker = Path(__file__).with_suffix(".marker")\n'
@@ -1122,7 +1126,7 @@ class RuntimeTests(unittest.TestCase):
                 '    raise SystemExit(75)\n'
                 'raise SystemExit(7)\n', encoding='utf-8',
             )
-            with patch('bot.__file__', str(script)):
+            with patch.object(runtime, 'ROOT', script.parent):
                 self.assertEqual(run_supervised(), 7)
             wait.assert_called_once_with(5)
 
@@ -1162,7 +1166,7 @@ class RuntimeTests(unittest.TestCase):
                 errors.append(error)
 
         telegram.call.side_effect = poll
-        with patch('bot.handle_update', side_effect=process):
+        with patch.object(runtime, 'handle_update', side_effect=process):
             worker = threading.Thread(target=run)
             worker.start()
             try:
@@ -1180,10 +1184,10 @@ class RuntimeTests(unittest.TestCase):
         self.assertIn(4, acknowledged)
 
     def test_failed_worker_shuts_down_the_bot_with_restart_exit_code(self):
-        with tempfile.TemporaryDirectory() as folder, patch('bot.ROOT', Path(folder)), \
-                patch('bot.load_settings', return_value=('test', 'secret', 60, 15, 15, 'off', {}, '')), \
+        with tempfile.TemporaryDirectory() as folder, patch.object(runtime, 'ROOT', Path(folder)), \
+                patch.object(runtime, 'load_settings', return_value=('test', 'secret', 60, 15, 15, 'off', {}, '')), \
                 patch.object(Monitor, 'run', side_effect=RuntimeError('worker failed')), \
-                patch('bot.receive') as receive_updates, self.assertLogs(level='ERROR') as logs:
+                patch.object(runtime, 'receive') as receive_updates, self.assertLogs(level='ERROR') as logs:
             receive_updates.side_effect = lambda *args, shutdown, **kwargs: self.assertTrue(shutdown.wait(3))
             with self.assertRaises(SystemExit) as exit_status:
                 main()
@@ -1194,7 +1198,7 @@ class RuntimeTests(unittest.TestCase):
 class ClearChatTests(unittest.TestCase):
     def test_clear_requires_owner_confirmation_and_deletes_only_eligible_chat_messages(self):
         now = int(NOW.timestamp())
-        with tempfile.TemporaryDirectory() as folder, patch('bot.time', return_value=now):
+        with tempfile.TemporaryDirectory() as folder, patch.object(runtime, 'time', return_value=now):
             path = Path(folder) / 'test.db'
             initialize(path)
             wake = threading.Event()
@@ -1243,7 +1247,7 @@ class ClearChatTests(unittest.TestCase):
 
     def test_reply_clear_includes_untracked_messages_between_anchor_and_confirmation(self):
         now = int(NOW.timestamp())
-        with tempfile.TemporaryDirectory() as folder, patch('bot.time', return_value=now):
+        with tempfile.TemporaryDirectory() as folder, patch.object(runtime, 'time', return_value=now):
             path = Path(folder) / 'test.db'
             initialize(path)
             wake, telegram = threading.Event(), Mock()
@@ -1379,7 +1383,7 @@ class WatchManagementTests(unittest.TestCase):
             self.assertIn('Watch #17 · Paused', status.text)
 
     def test_health_shows_worker_cycles_and_queue_age_to_owner_only(self):
-        with tempfile.TemporaryDirectory() as folder, patch('bot.datetime', wraps=datetime) as clock:
+        with tempfile.TemporaryDirectory() as folder, patch.object(runtime, 'datetime', wraps=datetime) as clock:
             path = Path(folder) / 'test.db'
             initialize(path)
             clock.now.return_value = NOW
@@ -1483,9 +1487,9 @@ class WatchManagementTests(unittest.TestCase):
 
 class WatchSetupTests(unittest.TestCase):
     def test_guided_showtime_picker_uses_configured_feed_without_a_public_link(self):
-        with tempfile.TemporaryDirectory() as folder, patch('bot.district_theatre_directory', return_value=()), \
-                patch('bot.listing_directory', return_value=()), patch('bot.lookup_showtimes') as public, \
-                patch('bot.check_feed') as feed:
+        with tempfile.TemporaryDirectory() as folder, patch.object(runtime, 'district_theatre_directory', return_value=()), \
+                patch.object(runtime, 'listing_directory', return_value=()), patch.object(runtime, 'lookup_showtimes') as public, \
+                patch.object(runtime, 'check_feed') as feed:
             path = Path(folder) / 'test.db'
             initialize(path)
             telegram, wake = Mock(), threading.Event()
@@ -1542,7 +1546,7 @@ class WatchSetupTests(unittest.TestCase):
                 save_result(path, saved['id'], selection, Availability('open', 'unavailable', '19:30'), NOW)
                 result = Availability('open', 'available', '19:30', ('F10', 'G10'))
                 save_result(path, saved['id'], selection, result, NOW + timedelta(minutes=1))
-                with patch('bot.datetime', wraps=datetime) as clock:
+                with patch.object(runtime, 'datetime', wraps=datetime) as clock:
                     clock.now.return_value = NOW + timedelta(minutes=1)
                     Monitor(path, telegram, {}, 60, wake, threading.Event()).deliver()
                 telegram.send.assert_called_once()
@@ -1563,7 +1567,7 @@ class WatchSetupTests(unittest.TestCase):
     def test_city_opens_theatre_picker_with_pages_or_manual_entry_for_both_providers(self):
         for platform in ('bms', 'district'):
             with self.subTest(platform=platform), tempfile.TemporaryDirectory() as folder, \
-                    patch('bot.listing_directory') as listing, patch('bot.district_theatre_directory') as district:
+                    patch.object(runtime, 'listing_directory') as listing, patch.object(runtime, 'district_theatre_directory') as district:
                 path = Path(folder) / 'test.db'
                 initialize(path)
                 wake, telegram = threading.Event(), Mock()
@@ -1632,10 +1636,10 @@ class WatchSetupTests(unittest.TestCase):
             return ShowtimeOptions(('08:00',), ('ET101', 'ET102'), 'EXAM',
                                    tuple(slot for slot in slots if not selection.screen or slot.screen == selection.screen))
 
-        with tempfile.TemporaryDirectory() as folder, patch('bot.listing_directory', return_value=(cinema,)), \
-                patch('bot.lookup_showtimes', side_effect=showtimes), \
-                patch('bot.lookup_seat_categories', return_value=('Balcony',)), \
-                patch('bot.lookup_seat_rows', return_value=('F', 'G')) as rows:
+        with tempfile.TemporaryDirectory() as folder, patch.object(runtime, 'listing_directory', return_value=(cinema,)), \
+                patch.object(runtime, 'lookup_showtimes', side_effect=showtimes), \
+                patch.object(runtime, 'lookup_seat_categories', return_value=('Balcony',)), \
+                patch.object(runtime, 'lookup_seat_rows', return_value=('F', 'G')) as rows:
             path = Path(folder) / 'test.db'
             initialize(path)
             wake, telegram = threading.Event(), Mock()
@@ -1681,9 +1685,9 @@ class WatchSetupTests(unittest.TestCase):
         cinema_url = 'https://seats.movie/hyderabad/cinemas/example-cinema-exam'
         provider_link = 'https://in.bookmyshow.com/movies/hyd/seat-layout/ET5678/EXAM/444/20990101'
         cinema = Listing('exam', 'Example Cinema', cinema_url, 'hyderabad')
-        with tempfile.TemporaryDirectory() as folder, patch('bot.listing_directory', return_value=(cinema,)), \
-                patch('bot.bookmyshow_link_details', return_value={'movie': 'Example', 'time': '20:31'}), \
-                patch('bot.lookup_seat_categories', return_value=('Balcony', 'Lower Balcony')) as categories:
+        with tempfile.TemporaryDirectory() as folder, patch.object(runtime, 'listing_directory', return_value=(cinema,)), \
+                patch.object(runtime, 'bookmyshow_link_details', return_value={'movie': 'Example', 'time': '20:31'}), \
+                patch.object(runtime, 'lookup_seat_categories', return_value=('Balcony', 'Lower Balcony')) as categories:
             path = Path(folder) / 'test.db'
             initialize(path)
             wake, telegram = threading.Event(), Mock()
@@ -1728,8 +1732,8 @@ class WatchSetupTests(unittest.TestCase):
                 {'session_id': '555', 'show_datetime': '2099-01-01T20:31:00+05:30'},
             ]},
         ]}]}
-        with tempfile.TemporaryDirectory() as folder, patch('bot.listing_directory', return_value=(cinema,)), \
-                patch('bookmyshow.cinema_listing', return_value=('20990101', cinema_payload)):
+        with tempfile.TemporaryDirectory() as folder, patch.object(runtime, 'listing_directory', return_value=(cinema,)), \
+                patch.object(bookmyshow, 'cinema_listing', return_value=('20990101', cinema_payload)):
             path = Path(folder) / 'test.db'
             initialize(path)
             wake, telegram = threading.Event(), Mock()
@@ -1770,8 +1774,8 @@ class WatchSetupTests(unittest.TestCase):
         html = ''.join(f'<script type="application/ld+json">{json.dumps(item)}</script>' for item in (movie_data, show))
         catalog = []
         with tempfile.TemporaryDirectory() as folder, \
-                patch('bot.listing_directory', side_effect=lambda platform, city, period: tuple(catalog)) as directory, \
-                patch('ticket_sources.read_url', return_value=html.encode()) as read:
+                patch.object(runtime, 'listing_directory', side_effect=lambda platform, city, period: tuple(catalog)) as directory, \
+                patch.object(ticket_sources, 'read_url', return_value=html.encode()) as read:
             path = Path(folder) / 'test.db'
             initialize(path)
             wake, telegram = threading.Event(), Mock()
@@ -1846,8 +1850,8 @@ class WatchSetupTests(unittest.TestCase):
             self.assertIn('19:35 IST', review.text)
 
     def test_calendar_browses_months_and_selects_a_date_in_the_same_message(self):
-        with tempfile.TemporaryDirectory() as folder, patch('bot.datetime', wraps=datetime) as clock, \
-                patch('telegram_views.datetime', wraps=datetime) as view_clock, patch('bot.listing_directory', return_value=()):
+        with tempfile.TemporaryDirectory() as folder, patch.object(runtime, 'datetime', wraps=datetime) as clock, \
+                patch.object(telegram_views, 'datetime', wraps=datetime) as view_clock, patch.object(runtime, 'listing_directory', return_value=()):
             path = Path(folder) / 'test.db'
             initialize(path)
             clock.now.return_value = NOW
@@ -1888,8 +1892,8 @@ class WatchSetupTests(unittest.TestCase):
             self.assertIn('has expired', telegram.call.call_args.args[1]['text'])
 
     def test_guided_setup_validates_and_saves_only_after_confirmation(self):
-        with tempfile.TemporaryDirectory() as folder, patch('bot.lookup_showtimes', return_value=ShowtimeOptions(('08:00', '19:35'))), \
-                patch('bot.listing_directory', return_value=()):
+        with tempfile.TemporaryDirectory() as folder, patch.object(runtime, 'lookup_showtimes', return_value=ShowtimeOptions(('08:00', '19:35'))), \
+                patch.object(runtime, 'listing_directory', return_value=()):
             path = Path(folder) / 'test.db'
             initialize(path)
             wake = threading.Event()
@@ -1962,7 +1966,7 @@ class WatchSetupTests(unittest.TestCase):
     def test_time_picker_accepts_published_and_custom_times_without_typing(self):
         for mode, expected in (('published', '19:35'), ('custom', '19:37')):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder, \
-                    patch('bot.lookup_showtimes', return_value=ShowtimeOptions(('19:35',) if mode == 'published' else ())) as lookup:
+                    patch.object(runtime, 'lookup_showtimes', return_value=ShowtimeOptions(('19:35',) if mode == 'published' else ())) as lookup:
                 path = Path(folder) / 'test.db'
                 initialize(path)
                 wake, telegram = threading.Event(), Mock()
@@ -2017,7 +2021,7 @@ class WatchSetupTests(unittest.TestCase):
         for platform, theatre, item in (('BookMyShow', 'Art Cinemas Vanasthalipuram', art),
                                          ('District', 'Example Cinema', district)):
             with self.subTest(platform=platform), tempfile.TemporaryDirectory() as folder, \
-                    patch('bot.listing_directory', return_value=(item,)), patch('bot.lookup_showtimes', return_value=ShowtimeOptions(('19:35',))):
+                    patch.object(runtime, 'listing_directory', return_value=(item,)), patch.object(runtime, 'lookup_showtimes', return_value=ShowtimeOptions(('19:35',))):
                 path = Path(folder) / 'test.db'
                 initialize(path)
                 wake, telegram = threading.Event(), Mock()
@@ -2044,7 +2048,7 @@ class WatchSetupTests(unittest.TestCase):
                  'https://seats.movie/hyderabad/show/ACEV/27290?date=20261217&event=ET00439706&n=2')
         for url in links:
             with self.subTest(url=url), tempfile.TemporaryDirectory() as folder, \
-                    patch('bot.listing_directory', return_value=(art,)), patch('bot.lookup_showtimes', return_value=ShowtimeOptions()):
+                    patch.object(runtime, 'listing_directory', return_value=(art,)), patch.object(runtime, 'lookup_showtimes', return_value=ShowtimeOptions()):
                 path = Path(folder) / 'test.db'
                 initialize(path)
                 wake, telegram = threading.Event(), Mock()
@@ -2067,8 +2071,8 @@ class WatchSetupTests(unittest.TestCase):
                        for index in range(1, 8))
         for theatre in ('Geetha Cinemas', 'Unknown local name'):
             with self.subTest(theatre=theatre), tempfile.TemporaryDirectory() as folder, \
-                    patch('bot.listing_directory', return_value=(apsara, *others)), \
-                    patch('bot.lookup_showtimes', return_value=ShowtimeOptions(('19:35',))):
+                    patch.object(runtime, 'listing_directory', return_value=(apsara, *others)), \
+                    patch.object(runtime, 'lookup_showtimes', return_value=ShowtimeOptions(('19:35',))):
                 path = Path(folder) / 'test.db'
                 initialize(path)
                 wake, telegram = threading.Event(), Mock()

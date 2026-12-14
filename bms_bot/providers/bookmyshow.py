@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from html.parser import HTMLParser
 from urllib.parse import urlencode, urlsplit
 
-from ticket_sources import (
+from .ticket_sources import (
     Availability, SeatGroup, ShowAvailability, ShowtimeOptions, ShowtimeSlot, SourceError, json_field, match_key,
     matches_variant, matching_clock, official_link, read_url, same_region, screen_matches, seat_price,
 )
