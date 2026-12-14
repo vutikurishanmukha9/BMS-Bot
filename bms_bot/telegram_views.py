@@ -43,6 +43,14 @@ class ListingRequest:
 
 
 @dataclass(frozen=True)
+class MovieRequest:
+    nonce: str
+    answers: dict
+    page: int = 0
+    choice: str = ''
+
+
+@dataclass(frozen=True)
 class TheatreRequest:
     nonce: str
     answers: dict
@@ -191,6 +199,48 @@ def listing_question(request, feeds, candidates=(), error='', *, can_browse=Fals
     else:
         keyboard.append([watch_button(nonce, 'Watch by name', 'watch-by-name')])
     keyboard.append([watch_button(nonce, 'Back', 'back'), watch_button(nonce, 'Cancel', 'cancel')])
+    return TelegramMessage(text, keyboard)
+
+
+def movie_picker(request, movies=(), *, error='', manual=False):
+    nonce, answers = request.nonce, request.answers
+    city = escape(answers.get('booking_region') or answers['city'])
+    platform = PLATFORMS[answers['platform']]
+    step = WATCH_FIELDS.index('movie') + 1
+    text = f'<i>New watch · {step} of {len(WATCH_FIELDS) - 1}</i>\n\n<b>Which movie in {city}?</b>\n{platform}'
+    keyboard = []
+    if manual:
+        text += '\nType the movie title as it appears on the booking site.'
+        keyboard.append([watch_button(nonce, 'Browse movies', 'movies-0')])
+    elif movies:
+        size = 8
+        page = min(request.page, (len(movies) - 1) // size)
+        start = page * size
+        end = min(start + size, len(movies))
+        text += f' · {start + 1}–{end} of {len(movies)} movies'
+        for movie in movies[start:end]:
+            label = movie.name if len(movie.name) <= 58 else movie.name[:57] + '…'
+            keyboard.append([watch_button(nonce, label, f'movie-{movie.code}')])
+        navigation = []
+        if page:
+            navigation.append(watch_button(nonce, '‹ Previous', f'movies-{page - 1}'))
+        if end < len(movies):
+            navigation.append(watch_button(nonce, 'Next ›', f'movies-{page + 1}'))
+        if navigation:
+            keyboard.append(navigation)
+    else:
+        if not error:
+            text += '\nNo published movies were found for this locality.'
+        text += '\nSearch the booking region for your cinema or type the movie title.'
+        keyboard.append([watch_button(nonce, 'Try again', 'movies-0')])
+    if answers.get('booking_region') and match_key(answers['booking_region']) != match_key(answers['city']):
+        text += f'\nYour locality · {escape(answers["city"])}'
+    if not manual:
+        keyboard.append([watch_button(nonce, 'Type movie name', 'movie-manual')])
+    keyboard.append([watch_button(nonce, 'Search another booking region', 'movie-region')])
+    keyboard.append([watch_button(nonce, 'Back', 'back'), watch_button(nonce, 'Cancel', 'cancel')])
+    if error:
+        text = f'⚠️ {escape(error)}\n\n{text}'
     return TelegramMessage(text, keyboard)
 
 
@@ -373,8 +423,11 @@ def watch_calendar(nonce, month, today, error=''):
 
 
 def watch_question(answers, nonce, feeds, error=''):
-    step = sum(field in answers for field in WATCH_FIELDS if field != 'url')
+    steps = tuple(step for step in WATCH_FIELDS if step != 'url')
     field = next_watch_field(answers)
+    if field == 'movie' and not answers.get('source_link'):
+        request = MovieRequest(nonce, answers)
+        return movie_picker(request, error=error, manual=True) if error else request
     if field == 'theatre':
         return TheatreRequest(nonce, answers, error=error)
     if field == 'date':
@@ -399,7 +452,7 @@ def watch_question(answers, nonce, feeds, error=''):
         keyboard.append([watch_button(nonce, 'Preferences', 'preferences')])
     else:
         question, detail = WATCH_QUESTIONS[field]
-        text = f'<i>New watch · {step + 1} of {len(WATCH_FIELDS) - 1}</i>\n\n<b>{question}</b>'
+        text = f'<i>New watch · {steps.index(field) + 1} of {len(steps)}</i>\n\n<b>{question}</b>'
         if detail:
             text += f'\n{detail}'
         if field == 'row':
@@ -410,7 +463,7 @@ def watch_question(answers, nonce, feeds, error=''):
             if not answers.get('session_id'):
                 keyboard.append([watch_button(nonce, 'Choose screen', 'pick-screen')])
     controls = [watch_button(nonce, 'Cancel', 'cancel')]
-    if step:
+    if any(step in answers for step in steps):
         controls.insert(0, watch_button(nonce, 'Back', 'back'))
     keyboard.append(controls)
     if error:
@@ -440,6 +493,10 @@ def watch_edit_prompt(answers, nonce, field, editing, error=''):
                  f'💺 {escape(row_label(selection))} · {seat_count(selection.count)} requested{watch_preferences(selection)}')
     else:
         question, detail = WATCH_QUESTIONS[field]
+        if field == 'booking_region' and next_watch_field(answers) == 'movie':
+            question = 'Which booking region should I search for movies?'
+            detail = ('Enter the nearby city or town where the platform lists your cinema. '
+                      f'Your watch will still show {escape(answers["city"])} as your locality.')
         text = f'<b>{question}</b>' + (f'\n{detail}' if detail else '')
         buttons = [watch_button(nonce, label, value) for label, value in watch_choices(field, answers, {})]
         keyboard = [buttons[index:index + 2] for index in range(0, len(buttons), 2)]

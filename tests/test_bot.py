@@ -12,12 +12,10 @@ from urllib.parse import parse_qs, urlsplit
 
 from bms_bot import runtime, telegram_views
 from bms_bot.providers import bookmyshow, district_seats, listing_lookup, ticket_sources
-from bms_bot.providers.bookmyshow import (
-    PublicSnapshots, bookmyshow_showtime_options, bookmyshow_showtimes, categorized_row_inventory, check_bookmyshow,
-    nearby_seats, row_inventory,
-)
+from bms_bot.providers.bookmyshow import PublicSnapshots, bookmyshow_showtime_options, bookmyshow_showtimes, check_bookmyshow
 from bms_bot.providers.district_seats import DistrictSeatMaps, is_selected_show, parse_layout
 from bms_bot.providers.listing_lookup import Listing, district_theatre_listings, listing_directory
+from bms_bot.providers.seat_matching import categorized_row_inventory, nearby_seats, row_inventory
 from bms_bot.providers.ticket_sources import (
     ANY_ROW, IST, Availability, DistrictPages, SeatGroup, Selection, ShowAvailability, ShowtimeOptions, ShowtimeSlot,
     SourceError, check_district, check_feed, city_slug, district_availability, district_showtimes, match_key,
@@ -77,6 +75,62 @@ def seats_page(key, data, city='hyderabad', date_code='20261217'):
 
 
 class SourceTests(unittest.TestCase):
+    def test_movie_directory_scopes_movies_to_platform_and_booking_region(self):
+        entries = [
+            {'title': 'Shared Movie', 'source': 'district', 'codes': {'bookmyshow': 'ET101', 'district': '1'}},
+            {'title': 'District Only', 'source': 'district', 'event_code': 'ET102', 'codes': {'district': '2'}},
+            {'title': 'BookMyShow Only', 'source': 'bookmyshow', 'event_code': 'ET103'},
+        ]
+        bms_url = 'https://seats.movie/rajahmundry'
+        bms_html = seats_page('/api/movies?city=rajahmundry', entries, 'rajamahendravaram-rajahmundry')
+        district_url = 'https://www.district.in/movies/kakinada-movie-tickets'
+        movie_url = DISTRICT_URL.replace('hyderabad', 'kakinada')
+        items = [
+            {'item': {'@type': 'Movie', 'name': 'Local Movie', 'url': movie_url}},
+            {'item': {'@type': 'Movie', 'name': 'Different City', 'url': DISTRICT_URL}},
+        ]
+        document = json.dumps({'@type': 'ItemList', 'itemListElement': items})
+        district_html = f'<script type="application/ld+json">{document}</script>'.encode()
+        with patch.object(listing_lookup, 'read_url', side_effect=lambda url, _: {bms_url: bms_html, district_url: district_html}[url]) as read:
+            movies = listing_lookup.movie_directory('bms', 'rajahmundry', -5)
+            self.assertEqual([(movie.code, movie.name) for movie in movies],
+                             [('et101', 'Shared Movie'), ('et103', 'BookMyShow Only')])
+            self.assertEqual(listing_lookup.movie_directory('district', 'kakinada', -5),
+                             (Listing('mv1234', 'Local Movie', movie_url, 'kakinada'),))
+            self.assertEqual([call.args[0] for call in read.call_args_list], [bms_url, district_url])
+        wrong_city = seats_page('/api/movies?city=rajahmundry', entries, 'hyderabad')
+        self.assertEqual(listing_lookup.bookmyshow_movies(wrong_city.decode(), 'rajahmundry'), ())
+
+    def test_movie_directory_resolves_city_aliases_without_guessing_ambiguous_regions(self):
+        regions = [
+            {'slug': 'vizag-visakhapatnam', 'name': 'Vizag (Visakhapatnam)', 'state': 'Andhra Pradesh'},
+            {'slug': 'pithapuram', 'name': 'Pithapuram', 'state': 'Andhra Pradesh'},
+            {'slug': 'bilaspur', 'name': 'Bilaspur', 'state': 'Chhattisgarh'},
+            {'slug': 'bilaspur-himachal-pradesh', 'name': 'Bilaspur (Himachal Pradesh)', 'state': 'Himachal Pradesh'},
+        ]
+        sitemap = b'''<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+            <url><loc>https://www.district.in/movies/vizag-movie-tickets</loc></url>
+            <url><loc>https://www.district.in/movies/bilaspur-movie-tickets</loc></url>
+            <url><loc>https://example.com/movies/visakhapatnam-movie-tickets</loc></url>
+        </urlset>'''
+        sources = {listing_lookup.DISTRICT_REGION_SITEMAP: sitemap, 'https://seats.movie/api/cities': json.dumps(regions).encode()}
+        pithapuram_movie = Listing('et1', 'Town Movie', '', 'pithapuram')
+        vizag_movie = Listing('mv1', 'City Movie', DISTRICT_URL.replace('hyderabad', 'vizag'), 'vizag')
+        catalogs = {('bms', 'pithapuram'): (pithapuram_movie,), ('district', 'vizag'): (vizag_movie,)}
+
+        def lookup(platform, city, period):
+            if city == 'visakhapatnam':
+                raise SourceError('Redirected', status=301)
+            return catalogs.get((platform, city), ())
+
+        with patch.object(listing_lookup, 'read_url', side_effect=lambda url, _: sources[url]) as read, \
+                patch.object(listing_lookup, 'movies_in_region', side_effect=lookup) as catalog:
+            self.assertEqual(listing_lookup.movie_directory('bms', 'pithapuram-andhra-pradesh', -2881), (pithapuram_movie,))
+            self.assertEqual(listing_lookup.movie_directory('district', 'visakhapatnam', -2881), (vizag_movie,))
+            self.assertEqual(listing_lookup.movie_directory('district', 'bilaspur-himachal-pradesh', -2881), ())
+        self.assertNotIn(('district', 'bilaspur', -2881), [call.args for call in catalog.call_args_list])
+        self.assertCountEqual([call.args[0] for call in read.call_args_list], sources)
+
     def test_any_row_combines_seats_and_keeps_adjacent_groups_within_one_row(self):
         layout = parse_layout([
             ('available seat, class EXECUTIVE, row F, column 11, price 212', '10'),
@@ -1407,6 +1461,36 @@ class WatchManagementTests(unittest.TestCase):
             self.assertIn('1 pending · oldest 4 min', status)
             self.assertEqual(command(43, '/health'), '')
 
+    def test_health_reports_check_duration_lateness_and_last_usable_result(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(runtime, 'datetime', wraps=datetime) as clock:
+            path = Path(folder) / 'test.db'
+            initialize(path)
+            feeds = {'district': ('https://example.com/check', '')}
+            monitor = Monitor(path, Mock(), feeds, 60, threading.Event(), threading.Event())
+            with database(path) as db:
+                db.execute('INSERT INTO watches (chat, watch_number, selection) VALUES (42, 1, ?)',
+                           (json.dumps(asdict(SELECTION)),))
+
+            clock.now.return_value = NOW
+            with patch.object(runtime, 'check_feed', return_value=Availability('waiting')), \
+                    patch.object(runtime, 'monotonic', side_effect=(100, 102.5)):
+                monitor.check(1, SELECTION)
+            with database(path) as db:
+                status = runtime.health_message(db, monitor, NOW).text
+            self.assertIn('District feed · check 2.5s · last usable 13 Dec 2026 · 10:00:00 IST', status)
+
+            monitor.cooldown['district-feed'] = 120
+            clock.now.return_value = NOW + timedelta(seconds=27)
+            with patch.object(runtime, 'check_feed', side_effect=SourceError('Unavailable')) as feed, \
+                    patch.object(runtime, 'monotonic', side_effect=(117, 124, 127)):
+                monitor.check(1, SELECTION)
+                feed.assert_not_called()
+                monitor.check(1, SELECTION)
+                feed.assert_called_once()
+            with database(path) as db:
+                status = runtime.health_message(db, monitor, clock.now.return_value).text
+            self.assertIn('District feed · check 3.0s · 4.0s past due · last usable 13 Dec 2026 · 10:00:00 IST', status)
+
     def test_beta_users_have_independent_watch_numbers_and_controls(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'test.db'
@@ -1489,6 +1573,7 @@ class WatchSetupTests(unittest.TestCase):
     def test_guided_showtime_picker_uses_configured_feed_without_a_public_link(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(runtime, 'district_theatre_directory', return_value=()), \
                 patch.object(runtime, 'listing_directory', return_value=()), patch.object(runtime, 'lookup_showtimes') as public, \
+                patch.object(runtime, 'movie_directory', return_value=()), \
                 patch.object(runtime, 'check_feed') as feed:
             path = Path(folder) / 'test.db'
             initialize(path)
@@ -1499,7 +1584,7 @@ class WatchSetupTests(unittest.TestCase):
             feed.return_value = Availability('open', shows=(
                 ShowAvailability('one', '16:45', 'open'), ShowAvailability('two', '21:30', 'open'),
             ))
-            for index, value in enumerate((f'/start {secret}', '/watch', 'District', 'Example', 'Hyderabad',
+            for index, value in enumerate((f'/start {secret}', '/watch', 'District', 'Hyderabad', 'Example',
                                            'Example Cinema', '2099-01-01', 'Skip'), 1):
                 handle_update(telegram, path, {'message': {'chat': chat, 'message_id': index, 'text': value}},
                               secret, feed_config, wake)
@@ -1564,9 +1649,114 @@ class WatchSetupTests(unittest.TestCase):
                 self.assertIn('Any row, any seat · 2 seats requested', review.text)
                 self.assertIn('Watch #1 updated', tap(review, 'Save watch').text)
 
-    def test_city_opens_theatre_picker_with_pages_or_manual_entry_for_both_providers(self):
+    def test_city_opens_paginated_movie_picker_with_manual_entry_for_both_providers(self):
+        for platform, slug, code_prefix in (('bms', 'vizag-visakhapatnam', 'et'), ('district', 'vizag', 'mv')):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as folder, \
+                    patch.object(runtime, 'movie_directory') as catalog, patch.object(runtime, 'listing_directory', return_value=()), \
+                    patch.object(runtime, 'district_theatre_directory', return_value=()):
+                path = Path(folder) / 'test.db'
+                initialize(path)
+                wake, telegram = threading.Event(), Mock()
+                secret = 'test-passphrase-1234'
+                chat = {'id': 42, 'type': 'private'}
+                movies = tuple(Listing(f'{code_prefix}{number}', f'Movie {number:02}',
+                                       DISTRICT_URL.replace('hyderabad', slug).replace('1234', str(number))
+                                       if platform == 'district' else '', slug)
+                               for number in range(1, 11))
+                catalog.return_value = tuple(reversed(movies))
+
+                def send(text):
+                    handle_update(telegram, path, {'message': {'chat': chat, 'text': text}}, secret, {}, wake)
+                    return telegram.send.call_args.args[1]
+
+                def tap(prompt, label):
+                    data = next(button['callback_data'] for row in prompt.keyboard for button in row if button['text'] == label)
+                    callback = {'id': 'movie', 'from': {'id': 42}, 'message': {'chat': chat, 'message_id': 25}, 'data': data}
+                    handle_update(telegram, path, {'callback_query': callback}, secret, {}, wake)
+                    return telegram.edit.call_args.args[2]
+
+                send(f'/start {secret}')
+                send('/watch')
+                self.assertIn('2 of 8', send(platform).text)
+                picker = send('Vizag')
+                self.assertIn('3 of 8', picker.text)
+                self.assertIn('Which movie in Vizag?', picker.text)
+                self.assertIn('1–8 of 10', picker.text)
+                self.assertEqual(picker.keyboard[0][0]['text'], 'Movie 01')
+                self.assertEqual(catalog.call_args.args[:2], (platform, slug))
+                second = tap(picker, 'Next ›')
+                self.assertIn('9–10 of 10', second.text)
+                self.assertEqual(tap(second, '‹ Previous'), picker)
+                self.assertIn('Which theatre in Vizag?', tap(second, 'Movie 10').text)
+                with database(path) as db:
+                    answers = json.loads(db.execute('SELECT answers FROM watch_drafts').fetchone()[0])
+                self.assertEqual(answers['movie'], 'Movie 10')
+                if platform == 'district':
+                    self.assertEqual((answers['movie_ids'], answers['url']), (['mv10'], movies[-1].url))
+
+                picker = send('/back')
+                self.assertIn('Which movie in Vizag?', picker.text)
+                manual = tap(picker, 'Type movie name')
+                self.assertIn('Type the movie title', manual.text)
+                self.assertEqual(tap(manual, 'Browse movies'), send('/watch'))
+                self.assertIn('Which theatre in Vizag?', send('Unlisted Movie').text)
+                with database(path) as db:
+                    answers = json.loads(db.execute('SELECT answers FROM watch_drafts').fetchone()[0])
+                self.assertEqual(answers['movie'], 'Unlisted Movie')
+                self.assertNotIn('movie_ids', answers)
+                self.assertNotIn('url', answers)
+
+                catalog.side_effect = SourceError('Catalog unavailable')
+                self.assertIn('catalog could not be reached', send('/back').text)
+                self.assertIn('Which theatre in Vizag?', send('Another Unlisted Movie').text)
+
+    def test_movie_picker_preserves_locality_with_an_alternate_booking_region(self):
+        for locality, region in (('Remuna', 'Balasore'), ('Visakhapatnam', 'Vizag')):
+            with self.subTest(locality=locality), tempfile.TemporaryDirectory() as folder, \
+                    patch.object(runtime, 'movie_directory') as catalog, \
+                    patch.object(runtime, 'district_theatre_directory', return_value=()) as theatres:
+                path = Path(folder) / 'test.db'
+                initialize(path)
+                telegram, wake = Mock(), threading.Event()
+                secret = 'test-passphrase-1234'
+                chat = {'id': 42, 'type': 'private'}
+                movie_url = DISTRICT_URL.replace('hyderabad', region.lower())
+                movie = Listing('mv1234', 'Regional Movie', movie_url, region.lower())
+                catalog.side_effect = lambda platform, city, period: () if city == 'remuna' else (movie,)
+
+                def send(text):
+                    handle_update(telegram, path, {'message': {'chat': chat, 'text': text}}, secret, {}, wake)
+                    return telegram.send.call_args.args[1]
+
+                def tap(prompt, label):
+                    data = next(button['callback_data'] for row in prompt.keyboard for button in row if button['text'] == label)
+                    callback = {'id': 'region', 'from': {'id': 42}, 'message': {'chat': chat, 'message_id': 25}, 'data': data}
+                    telegram.edit.reset_mock()
+                    handle_update(telegram, path, {'callback_query': callback}, secret, {}, wake)
+                    return telegram.edit.call_args.args[2] if telegram.edit.called else telegram.send.call_args.args[1]
+
+                for text in (f'/start {secret}', '/watch', 'District'):
+                    send(text)
+                picker = send(locality)
+                if locality == 'Remuna':
+                    self.assertIn('No published movies', picker.text)
+                    question = tap(picker, 'Search another booking region')
+                    self.assertIn('Which booking region should I search for movies?', question.text)
+                    self.assertIn('Which movie in Remuna?', tap(question, 'Back').text)
+                    tap(send('/watch'), 'Search another booking region')
+                    picker = send(region)
+                self.assertIn(f'Which movie in {region}?', picker.text)
+                self.assertIn(f'Your locality · {locality}', picker.text)
+                self.assertIn(f'Which theatre in {region}?', tap(picker, 'Regional Movie').text)
+                self.assertEqual(theatres.call_args.args[0], region.lower())
+                with database(path) as db:
+                    answers = json.loads(db.execute('SELECT answers FROM watch_drafts').fetchone()[0])
+                self.assertEqual((answers['city'], answers['booking_region'], answers['url']), (locality, region, movie_url))
+
+    def test_movie_opens_theatre_picker_with_pages_or_manual_entry_for_both_providers(self):
         for platform in ('bms', 'district'):
             with self.subTest(platform=platform), tempfile.TemporaryDirectory() as folder, \
+                    patch.object(runtime, 'movie_directory', return_value=()), \
                     patch.object(runtime, 'listing_directory') as listing, patch.object(runtime, 'district_theatre_directory') as district:
                 path = Path(folder) / 'test.db'
                 initialize(path)
@@ -1590,9 +1780,9 @@ class WatchSetupTests(unittest.TestCase):
                     return telegram.edit.call_args.args[2]
 
                 send(f'/start {password}')
-                for text in ('/watch', platform, 'Example'):
+                for text in ('/watch', platform, 'Hyderabad'):
                     send(text)
-                picker = send('Hyderabad')
+                picker = send('Example')
                 self.assertIn('Which theatre in Hyderabad?', picker.text)
                 self.assertIn('1–8 of 10', picker.text)
                 self.assertEqual(picker.keyboard[0][0]['text'], 'Theatre 01' if platform == 'bms' else 'Theatre 10')
@@ -1610,9 +1800,9 @@ class WatchSetupTests(unittest.TestCase):
                     self.assertNotIn('url', draft)
 
                 send('/cancel')
-                for text in ('/watch', platform, 'Example'):
+                for text in ('/watch', platform, 'Hyderabad'):
                     send(text)
-                self.assertIn('Type the theatre name', tap(send('Hyderabad'), 'Type theatre name').text)
+                self.assertIn('Type the theatre name', tap(send('Example'), 'Type theatre name').text)
                 self.assertIn('Which date', send('Unlisted Village Theatre').text)
                 with database(path) as db:
                     draft = json.loads(db.execute('SELECT answers FROM watch_drafts').fetchone()[0])
@@ -1621,9 +1811,9 @@ class WatchSetupTests(unittest.TestCase):
 
                 send('/cancel')
                 listing.side_effect = district.side_effect = SourceError('Directory unavailable')
-                for text in ('/watch', platform, 'Example'):
+                for text in ('/watch', platform, 'Hyderabad'):
                     send(text)
-                self.assertIn('directory could not be reached', send('Hyderabad').text)
+                self.assertIn('directory could not be reached', send('Example').text)
                 self.assertIn('Which date', send('Offline Theatre').text)
 
     def test_watch_picker_saves_screen_scoped_row_price_and_alert_mode(self):
@@ -1637,6 +1827,7 @@ class WatchSetupTests(unittest.TestCase):
                                    tuple(slot for slot in slots if not selection.screen or slot.screen == selection.screen))
 
         with tempfile.TemporaryDirectory() as folder, patch.object(runtime, 'listing_directory', return_value=(cinema,)), \
+                patch.object(runtime, 'movie_directory', return_value=()), \
                 patch.object(runtime, 'lookup_showtimes', side_effect=showtimes), \
                 patch.object(runtime, 'lookup_seat_categories', return_value=('Balcony',)), \
                 patch.object(runtime, 'lookup_seat_rows', return_value=('F', 'G')) as rows:
@@ -1658,7 +1849,7 @@ class WatchSetupTests(unittest.TestCase):
                 handle_update(telegram, path, {'callback_query': callback}, secret, {}, wake)
                 return telegram.edit.call_args.args[2] if telegram.edit.called else telegram.send.call_args.args[1]
 
-            for value in (f'/start {secret}', '/watch', 'bms', 'Example', 'Vizag', 'Example Cinema'):
+            for value in (f'/start {secret}', '/watch', 'bms', 'Vizag', 'Example', 'Example Cinema'):
                 send(value)
             screens = tap(send('2099-01-01'), 'Choose screen')
             self.assertIn('08:00 IST · Jagadamba · English · 3D', screens.text)
@@ -1775,6 +1966,7 @@ class WatchSetupTests(unittest.TestCase):
         catalog = []
         with tempfile.TemporaryDirectory() as folder, \
                 patch.object(runtime, 'listing_directory', side_effect=lambda platform, city, period: tuple(catalog)) as directory, \
+                patch.object(runtime, 'movie_directory', return_value=()), \
                 patch.object(ticket_sources, 'read_url', return_value=html.encode()) as read:
             path = Path(folder) / 'test.db'
             initialize(path)
@@ -1794,7 +1986,7 @@ class WatchSetupTests(unittest.TestCase):
                 handle_update(telegram, path, {'callback_query': callback}, password, {}, wake)
                 return telegram.edit.call_args.args[2] if telegram.edit.called else telegram.send.call_args.args[1]
 
-            for answer in (f'/start {password}', '/watch', 'District', movie, village, theatre):
+            for answer in (f'/start {password}', '/watch', 'District', village, movie, theatre):
                 send(answer)
             region_prompt = tap(send(day), 'Search another region')
             self.assertIn('Which booking region', region_prompt.text)
@@ -1860,7 +2052,7 @@ class WatchSetupTests(unittest.TestCase):
             telegram = Mock()
             passphrase = 'test-passphrase-1234'
             chat = {'id': 42, 'type': 'private'}
-            for text in (f'/start {passphrase}', '/watch', 'District', 'Example', 'Hyderabad', 'Example Cinema'):
+            for text in (f'/start {passphrase}', '/watch', 'District', 'Hyderabad', 'Example', 'Example Cinema'):
                 prompt = handle_command(path, 42, text, passphrase, {}, wake)
 
             def tap(view, label):
@@ -1893,6 +2085,7 @@ class WatchSetupTests(unittest.TestCase):
 
     def test_guided_setup_validates_and_saves_only_after_confirmation(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(runtime, 'lookup_showtimes', return_value=ShowtimeOptions(('08:00', '19:35'))), \
+                patch.object(runtime, 'movie_directory', return_value=()), \
                 patch.object(runtime, 'listing_directory', return_value=()):
             path = Path(folder) / 'test.db'
             initialize(path)
@@ -1923,18 +2116,18 @@ class WatchSetupTests(unittest.TestCase):
             self.assertIn('Answer one question at a time', message(f'/start {passphrase}').text)
             platform = message('/watch')
             self.assertIn('Which platform', platform.text)
-            self.assertIn('movie title', press(platform, 'District').text)
-            city_prompt = message('Example')
-            self.assertIn('Which city', city_prompt.text)
-            self.assertEqual(message('/watch'), city_prompt)
-            self.assertIn('movie title', press(city_prompt, 'Back').text)
-            self.assertIn('Which city', message('Example').text)
+            self.assertIn('Which city', press(platform, 'District').text)
+            movie_prompt = message('Hyderabad')
+            self.assertIn('Which movie', movie_prompt.text)
+            self.assertEqual(message('/watch'), movie_prompt)
+            self.assertIn('Which city', press(movie_prompt, 'Back').text)
+            self.assertIn('Which movie', message('Hyderabad').text)
             replies = telegram.send.call_count
-            message('Example', repeat=True)
+            message('Hyderabad', repeat=True)
             press(platform, 'BookMyShow')
             self.assertEqual(telegram.send.call_count, replies)
             self.assertIn('has expired', telegram.call.call_args.args[1]['text'])
-            self.assertIn('Which theatre', message('Hyderabad').text)
+            self.assertIn('Which theatre', message('Example').text)
             self.assertIn('Which date', message('Example Cinema').text)
             self.assertIn('Enter a valid show date', message('2099-02-31').text)
             self.assertIn('Help me find the listing', message('2099-01-01').text)
@@ -1972,7 +2165,7 @@ class WatchSetupTests(unittest.TestCase):
                 wake, telegram = threading.Event(), Mock()
                 passphrase = 'test-passphrase-1234'
                 chat = {'id': 42, 'type': 'private'}
-                for text in (f'/start {passphrase}', '/watch', 'District', 'Example', 'Hyderabad', 'Example Cinema', '2099-01-01'):
+                for text in (f'/start {passphrase}', '/watch', 'District', 'Hyderabad', 'Example', 'Example Cinema', '2099-01-01'):
                     handle_command(path, 42, text, passphrase, {}, wake)
                 handle_update(telegram, path, {'message': {'chat': chat, 'text': DISTRICT_URL}}, passphrase, {}, wake)
                 picker = telegram.send.call_args.args[1]
@@ -2027,7 +2220,7 @@ class WatchSetupTests(unittest.TestCase):
                 wake, telegram = threading.Event(), Mock()
                 password = 'test-passphrase-1234'
                 chat = {'id': 42, 'type': 'private'}
-                for text in (f'/start {password}', '/watch', platform, 'Example', 'Hyderabad', theatre):
+                for text in (f'/start {password}', '/watch', platform, 'Hyderabad', 'Example', theatre):
                     handle_command(path, 42, text, password, {}, wake)
                 handle_update(telegram, path, {'message': {'chat': chat, 'text': '2099-01-01'}}, password, {}, wake)
                 prompt = telegram.send.call_args.args[1]
@@ -2054,7 +2247,7 @@ class WatchSetupTests(unittest.TestCase):
                 wake, telegram = threading.Event(), Mock()
                 password = 'test-passphrase-1234'
                 chat = {'id': 42, 'type': 'private'}
-                for text in (f'/start {password}', '/watch', 'BookMyShow', 'Example', 'Hyderabad', 'ART', '2099-01-01'):
+                for text in (f'/start {password}', '/watch', 'BookMyShow', 'Hyderabad', 'Example', 'ART', '2099-01-01'):
                     handle_command(path, 42, text, password, {}, wake)
                 handle_update(telegram, path, {'message': {'chat': chat, 'text': url}}, password, {}, wake)
                 self.assertIn('Which showtime', telegram.send.call_args.args[1].text)
@@ -2078,7 +2271,7 @@ class WatchSetupTests(unittest.TestCase):
                 wake, telegram = threading.Event(), Mock()
                 password = 'test-passphrase-1234'
                 chat = {'id': 42, 'type': 'private'}
-                for text in (f'/start {password}', '/watch', 'BookMyShow', 'Example', city, theatre):
+                for text in (f'/start {password}', '/watch', 'BookMyShow', city, 'Example', theatre):
                     handle_command(path, 42, text, password, {}, wake)
                 handle_update(telegram, path, {'message': {'chat': chat, 'text': '2099-01-01'}}, password, {}, wake)
                 prompt = telegram.send.call_args.args[1]

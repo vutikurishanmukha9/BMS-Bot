@@ -1,3 +1,4 @@
+import json
 import re
 from dataclasses import dataclass
 from datetime import date
@@ -5,6 +6,7 @@ from difflib import SequenceMatcher
 from functools import lru_cache
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, quote, urlencode, urljoin, urlsplit
+from xml.etree import ElementTree
 
 from .bookmyshow import SEATS_SITE, PublishedData, bookmyshow_city_matches, cinema_link
 from .ticket_sources import (DISTRICT_MOVIE, DISTRICT_SITE, DISTRICT_VARIANT, ListingData, SourceError,
@@ -18,6 +20,9 @@ BOOKMYSHOW_SHOW = re.compile(
 )
 BOOKMYSHOW_CINEMA = re.compile(r'/cinemas/[^/]+/[^/]+/buytickets/([a-z0-9]+)(?:/[0-9]{8})?/?', re.I | re.ASCII)
 SEATS_SHOW = re.compile(r'/([a-z0-9-]+)/show/([a-z0-9]+)/[0-9]+/?', re.I | re.ASCII)
+REGION_SLUG = re.compile(r'[a-z0-9]+(?:-[a-z0-9]+)*', re.ASCII)
+DISTRICT_REGION_PAGE = re.compile(r'/movies/([a-z0-9-]+)-movie-tickets/?', re.ASCII)
+DISTRICT_REGION_SITEMAP = 'https://cdn.district.in/sitemap/sitemap-movies-city.xml'
 BOOKMYSHOW_THEATRE_ALIASES = {
     ('rajahmundry', 'gatr'): {'geethacinemas', 'geetacinemas', 'geethaapsara', 'geetaapsara',
                              'geethaapsaratheatre', 'geetaapsaratheatre'},
@@ -74,6 +79,34 @@ def bookmyshow_listings(html, city):
             if code in names:
                 listings[code] = Listing(code, names[code], SEATS_SITE + path, city)
     return tuple(listings.values())
+
+
+def bookmyshow_movies(html, city):
+    document = PublishedData()
+    try:
+        document.feed(html)
+        key = '/api/movies?' + urlencode({'city': city})
+        catalog = document.snapshot(key) if isinstance(document.payload, list) else None
+    except (TypeError, ValueError, RecursionError):
+        raise SourceError('The BookMyShow movie catalog could not be read.') from None
+    published_city = json_field(catalog, 'meta', 'city')
+    if not isinstance(published_city, str) or not bookmyshow_city_matches(city, published_city):
+        return ()
+    if json_field(catalog, 'meta', 'sources', 'bookmyshow') != 'ok':
+        raise SourceError('BookMyShow did not publish a movie catalog for this locality.')
+    entries = json_field(catalog, 'data')
+    movies = {}
+    for entry in entries if isinstance(entries, list) else ():
+        code = json_field(entry, 'codes', 'bookmyshow')
+        if not code and json_field(entry, 'source') == 'bookmyshow':
+            code = json_field(entry, 'event_code')
+        title = json_field(entry, 'title')
+        if not isinstance(code, str) or not re.fullmatch(r'ET[0-9]+', code, re.I | re.ASCII):
+            continue
+        name = ' '.join(title.split()) if isinstance(title, str) else ''
+        if name and len(name) <= 150:
+            movies[code.lower()] = Listing(code.lower(), name, '', city)
+    return tuple(movies.values())
 
 
 def district_listings(html, city):
@@ -154,6 +187,96 @@ def listing_directory(platform, city, _period):
         raise
     parse_listings = bookmyshow_listings if platform == 'bms' else district_listings
     return parse_listings(html, city)
+
+
+@lru_cache(maxsize=2)
+def bookmyshow_region_names(_day):
+    try:
+        entries = json.loads(read_url(f'{SEATS_SITE}/api/cities', 'application/json'))
+    except (UnicodeError, ValueError):
+        raise SourceError('The BookMyShow region directory could not be read.') from None
+    regions = {}
+    for entry in entries if isinstance(entries, list) else ():
+        slug, name, state = (json_field(entry, field) for field in ('slug', 'name', 'state'))
+        if not isinstance(slug, str) or not REGION_SLUG.fullmatch(slug) or not isinstance(name, str):
+            continue
+        state = state if isinstance(state, str) else ''
+        names = {slug, name, f'{name} {state}'}
+        names.update(part.strip() for part in re.split(r'[()/]', name) if match_key(part) != match_key(state))
+        regions[slug] = {match_key(value) for value in names} - {''}
+    return regions
+
+
+@lru_cache(maxsize=2)
+def district_movie_regions(_day):
+    try:
+        sitemap = ElementTree.fromstring(read_url(DISTRICT_REGION_SITEMAP, 'application/xml'))
+    except ElementTree.ParseError:
+        raise SourceError('The District region directory could not be read.') from None
+    regions = set()
+    for location in sitemap.iterfind('.//{*}loc'):
+        url = (location.text or '').strip()
+        if not official_link('district', url):
+            continue
+        match = DISTRICT_REGION_PAGE.fullmatch(urlsplit(url).path)
+        if match:
+            regions.add(match[1])
+    return frozenset(regions)
+
+
+def catalog_region_alias(platform, city, day):
+    key = match_key(city)
+    if platform == 'district':
+        district_regions = district_movie_regions(day)
+        if city in district_regions:
+            return ''
+        literal = [slug for slug in district_regions if match_key(slug) == key]
+        if len(literal) == 1:
+            return literal[0]
+    bms_regions = bookmyshow_region_names(day)
+    candidates = [(slug, names) for slug, names in bms_regions.items() if key in names]
+    if len(candidates) != 1:
+        return ''
+    slug, names = candidates[0]
+    if platform == 'bms':
+        return slug if slug != city else ''
+    # A published alternate name can point to District's slug if it identifies only one city.
+    other_names = set().union(*(aliases for other, aliases in bms_regions.items() if other != slug))
+    unique_names = names - other_names
+    district_matches = [region for region in district_regions if match_key(region) in unique_names]
+    return district_matches[0] if len(district_matches) == 1 else ''
+
+
+def movies_in_region(platform, city, period):
+    if platform == 'district':
+        return listing_directory(platform, city, period)
+    try:
+        html = read_url(f'{SEATS_SITE}/{quote(city, safe="")}', 'text/html').decode('utf-8', errors='replace')
+    except SourceError as error:
+        if error.status == 404 and not error.retry_after:
+            return ()
+        raise
+    return bookmyshow_movies(html, city)
+
+
+@lru_cache(maxsize=64)
+def movie_directory(platform, city, period):
+    if not city:
+        return ()
+    try:
+        movies = movies_in_region(platform, city, period)
+    except SourceError as error:
+        if error.retry_after or error.status not in (301, 302, 303, 307, 308):
+            raise
+        # Resolve redirects through a published region name instead of following the location blindly.
+        movies = ()
+    if movies:
+        return movies
+    try:
+        alias = catalog_region_alias(platform, city, period // (24 * 60))
+    except SourceError:
+        return ()
+    return movies_in_region(platform, alias, period) if alias else ()
 
 
 def show_link_code(platform, city, url):

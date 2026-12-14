@@ -62,7 +62,8 @@ Set the browser in `.env` and restart the bot. The browser reads the seat map in
 
 ## Create a watch
 
-1. Send `/watch`. Choose **BookMyShow** or **District**, then enter the movie and your city, town, or village.
+1. Send `/watch`. Choose **BookMyShow** or **District**, then enter your city, town, or village. Pick a movie from the published list or choose **Type movie name** if the title is missing. BookMyShow titles come from seats.movie and District titles come from District.
+   If your locality has no published catalog, choose **Search another booking region** and enter the nearby city or town where the platform lists your cinema. Your watch keeps your original locality.
 2. Pick a theatre from the list, or use **Type theatre name** to enter it yourself. Choose the date on the calendar. **Today**, **Tomorrow**, and all displayed showtimes use India Standard Time (IST).
 3. Pick a published showtime, choose **Any showtime** to watch the full date, or use **Pick a time** to enter a missing time. When a configured feed supplies showtimes, those appear in the picker.
 4. Enter a row such as `J`, or choose **Any row, any seat**. Enter how many seats you want, from 1 to 10.
@@ -105,7 +106,7 @@ To change a saved watch, open it from `/list` and tap **Edit** or **Change seats
 | `/pause 1`, `/resume 1` | Pause checks and clear pending alerts for the watch, or resume with a fresh check. |
 | `/stop 1` | Remove the watch. |
 | `/clear` | Ask for confirmation before deleting eligible recent messages in the private chat. |
-| `/health` | Owner only. Show the last completed monitoring and delivery cycles, the pending alert count, and the oldest recorded alert age. |
+| `/health` | Owner only. Show worker activity, the alert queue, and each source's latest check duration, scheduling delay, and last usable result. |
 
 Replace `1` with the watch number shown by `/list`. Each chat can have up to 25 active watches, including paused watches that have yet to end.
 

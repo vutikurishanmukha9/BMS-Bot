@@ -23,11 +23,14 @@ DISTRICT_SITE = 'https://www.district.in'
 DISTRICT_LISTING_NOTE = 'Open the District seat map to check this row.'
 DISTRICT_MOVIE = re.compile(r'/movies/[a-z0-9-]+-movie-tickets-in-([a-z0-9-]+)-MV([0-9]+)/?', re.I | re.ASCII)
 DISTRICT_VARIANT = re.compile(r'[a-zA-Z0-9]{1,40}')
-COMMON_REGION_ALIASES = {'hyd': 'hyderabad', 'bangalore': 'bengaluru', 'bombay': 'mumbai', 'madras': 'chennai'}
+COMMON_REGION_ALIASES = {
+    'hyd': 'hyderabad', 'bangalore': 'bengaluru', 'bombay': 'mumbai', 'madras': 'chennai', 'gurugram': 'gurgaon',
+}
 RAJAHMUNDRY_NAMES = {'rajahmundry', 'rajamahendravaram', 'rajamahendravaramrajahmundry', 'rajahmundryrajamahendravaram'}
 VIZAG_NAMES = {'vizag', 'visakhapatnam', 'vizagvisakhapatnam', 'visakhapatnamvizag'}
 OPEN_OFFERS = tuple(f'https://schema.org/{name}' for name in ('InStock', 'LimitedAvailability', 'PreOrder', 'PreSale', 'OnlineOnly'))
 MAX_BYTES = 12_000_000
+MAPS_PER_CHECK = 3
 
 
 class SourceError(Exception):

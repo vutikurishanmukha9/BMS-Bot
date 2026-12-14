@@ -6,9 +6,9 @@ from datetime import datetime, timedelta
 from time import monotonic
 from urllib.parse import parse_qs, urlsplit
 
-from .bookmyshow import MAPS_PER_CHECK, categorized_row_inventory, nearby_seats
+from .seat_matching import categorized_row_inventory, nearby_seats
 from .ticket_sources import (
-    DISTRICT_LISTING_NOTE, DISTRICT_VARIANT, IST, SourceError, city_slug, district_movie_link, district_page_url,
+    DISTRICT_LISTING_NOTE, DISTRICT_VARIANT, IST, MAPS_PER_CHECK, SourceError, city_slug, district_movie_link, district_page_url,
     district_seat_link, district_seat_session, same_region,
 )
 

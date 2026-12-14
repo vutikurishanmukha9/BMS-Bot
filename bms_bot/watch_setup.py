@@ -5,7 +5,7 @@ from .providers.bookmyshow import cinema_link
 from .providers.ticket_sources import ANY_ROW, IST, PLATFORMS, Selection, district_movie_link, match_key, official_link
 
 
-WATCH_FIELDS = ('platform', 'movie', 'city', 'theatre', 'date', 'url', 'time', 'row', 'count')
+WATCH_FIELDS = ('platform', 'city', 'movie', 'theatre', 'date', 'url', 'time', 'row', 'count')
 COMMAND_FIELDS = ('platform', 'movie', 'city', 'theatre', 'date', 'time', 'row', 'count', 'url')
 ANY_SEAT_LABEL = 'Any row, any seat'
 WATCH_CHOICES = {
