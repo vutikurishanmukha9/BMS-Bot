@@ -2,15 +2,17 @@ import re
 from datetime import date, datetime, timedelta
 
 from bookmyshow import cinema_link
-from ticket_sources import IST, PLATFORMS, Selection, district_movie_link, match_key, official_link
+from ticket_sources import ANY_ROW, IST, PLATFORMS, Selection, district_movie_link, match_key, official_link
 
 
 WATCH_FIELDS = ('platform', 'movie', 'city', 'theatre', 'date', 'url', 'time', 'row', 'count')
 COMMAND_FIELDS = ('platform', 'movie', 'city', 'theatre', 'date', 'time', 'row', 'count', 'url')
+ANY_SEAT_LABEL = 'Any row, any seat'
 WATCH_CHOICES = {
     'platform': (('BookMyShow', 'bms'), ('District', 'district')),
     'date': (('Today', 'today'), ('Tomorrow', 'tomorrow')),
     'time': (('Any showtime', '*'),),
+    'row': ((ANY_SEAT_LABEL, ANY_ROW),),
     'url': (('Skip link', 'skip'),),
     'review': (('Save watch', 'save'),),
     'booking_region': (('Use my locality', 'use-locality'),),
@@ -18,7 +20,7 @@ WATCH_CHOICES = {
                  ('Tamil', 'tamil'), ('Malayalam', 'malayalam'), ('Kannada', 'kannada')),
     'format': (('Any format', 'any'), ('2D', '2d'), ('3D', '3d'), ('IMAX', 'imax'), ('IMAX 3D', 'imax-3d'),
                ('4DX', '4dx'), ('Dolby Cinema', 'dolby-cinema')),
-    'adjacent': (('Seats together', 'together'), ('Any seats in the row', 'separate')),
+    'adjacent': (('Seats together', 'together'), ('Separate seats are fine', 'separate')),
     'seat_category': (('Any category', 'any'),),
     'screen': (('All matching screens', 'any'),),
     'alert_mode': (('Booking opens', 'booking'), ('My seats are available', 'seats'), ('Both', 'both')),
@@ -39,6 +41,11 @@ def watch_choices(field, answers, feeds):
     if field == 'booking_region' and not answers.get('booking_region'):
         return ()
     return WATCH_CHOICES.get(field, ())
+
+
+def watch_edit_choices(field, answers, editing):
+    choices = WATCH_SEAT_EDITS if field == 'seat-options' else WATCH_EDITS if editing else WATCH_PREFERENCES
+    return tuple(choice for choice in choices if answers.get('row') != ANY_ROW or choice[1] != 'nearby_rows')
 
 
 def watch_fields(answers):
@@ -103,8 +110,10 @@ def parse_answer(field, value, answers, today):
             return f'{int(hours) % 12 + (12 if period.lower() == "pm" else 0):02}:{minutes}'
         raise ValueError('Enter a 24-hour time like 19:30, or choose Any showtime.')
     if field == 'row':
+        if value.casefold() in (ANY_ROW, 'any row', ANY_SEAT_LABEL.casefold()):
+            return ANY_ROW
         if not re.fullmatch(r'[A-Za-z0-9-]{1,16}', value):
-            raise ValueError('Enter just the row label, such as H or AA.')
+            raise ValueError(f'Enter a row label such as H or AA, or choose {ANY_SEAT_LABEL}.')
         return value.upper()
     if field == 'count':
         if not re.fullmatch(r'(?:[1-9]|10)', value):
@@ -119,9 +128,9 @@ def parse_answer(field, value, answers, today):
     if field == 'adjacent':
         if value.casefold() in ('together', 'yes', 'adjacent', 'seats together'):
             return True
-        if value.casefold() in ('separate', 'no', 'any', 'any seats'):
+        if value.casefold() in ('separate', 'no', 'any', 'any seats', 'any seats in the row', 'separate seats are fine'):
             return False
-        raise ValueError('Choose Seats together or Any seats in the row.')
+        raise ValueError('Choose Seats together or Separate seats are fine.')
     if field == 'nearby_rows':
         return list(nearby_row_labels(value))
     if field == 'seat_category':

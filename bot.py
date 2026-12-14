@@ -4,7 +4,11 @@ import logging
 import os
 import re
 import sqlite3
+import subprocess
+import sys
 import threading
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import date, datetime, timedelta
@@ -12,6 +16,7 @@ from functools import lru_cache
 from http.client import HTTPException
 from itertools import chain, groupby, islice
 from pathlib import Path
+from queue import SimpleQueue
 from secrets import token_hex
 from time import monotonic, sleep, time
 from urllib.error import HTTPError, URLError
@@ -20,6 +25,7 @@ from urllib.request import Request, build_opener
 
 from bookmyshow import (MAPS_PER_CHECK, PublicSnapshots, bookmyshow_link_details, bookmyshow_seat_categories,
                         bookmyshow_seat_options, bookmyshow_showtime_options, check_bookmyshow)
+from district_seats import DistrictSeatMaps
 from listing_lookup import district_theatre_directory, listing_directory, match_listings, show_link_code, start_link_answers
 from telegram_views import (
     HELP, SHOWS_PER_PAGE, ListingRequest, ShowtimeRequest, TelegramMessage, TheatreRequest, WatchPickerRequest, availability_message,
@@ -28,23 +34,29 @@ from telegram_views import (
     watch_list, watch_question, watch_saved, watch_summary,
 )
 from ticket_sources import (
-    IST, Availability, DistrictPages, NoRedirect, Selection, ShowtimeSlot, SourceError, check_district, check_feed, city_slug,
+    ANY_ROW, IST, Availability, DistrictPages, NoRedirect, Selection, ShowAvailability, ShowtimeOptions, ShowtimeSlot, SourceError, check_district, check_feed, city_slug,
     district_showtime_options, district_link_details, district_movie_link, stored_availability,
     match_key,
 )
 from watch_setup import (
-    WATCH_EDITS, WATCH_PREFERENCES, WATCH_SEAT_EDITS, check_watch_source, expiry, next_watch_field, parse_answer, parse_watch,
-    time_in_future, watch_choices, watch_fields,
+    check_watch_source, expiry, next_watch_field, parse_answer, parse_watch, time_in_future, watch_choices, watch_edit_choices,
+    watch_fields,
 )
 
 
 ROOT = Path(__file__).resolve().parent
 DISTRICT_PAGES = DistrictPages()
 MAX_WATCHES = 25
+BOOKING_POLL_SECONDS = 15
+DISTRICT_SEAT_POLL_SECONDS = 15
+PUBLIC_POLL_SECONDS = 60
 KNOWN_ROW_STATES = ('available', 'unavailable')
 CHAT_DELETE_WINDOW = 48 * 60 * 60
 PRIVATE_DICE_MIN_AGE = 24 * 60 * 60
 TELEGRAM_DELETE_BATCH = 100
+SEAT_ALERT_FRESH_SECONDS = 120
+WORKER_FAILURE_EXIT = 75
+CHAT_WORKERS = 4
 
 
 class TelegramError(Exception):
@@ -90,7 +102,10 @@ class Telegram:
     def send(self, chat, message):
         sent = self.call('sendMessage', self.message_payload(chat, message))
         if self.history_path is not None and isinstance(sent, dict):
-            remember_chat_message(self.history_path, chat, sent)
+            try:
+                remember_chat_message(self.history_path, chat, sent)
+            except sqlite3.Error:
+                logging.exception('Could not record a sent Telegram message')
 
     def edit(self, chat, message_id, message):
         payload = self.message_payload(chat, message)
@@ -139,7 +154,14 @@ def initialize(path):
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 watch INTEGER NOT NULL REFERENCES watches(id) ON DELETE CASCADE,
                 message TEXT NOT NULL,
-                keyboard TEXT
+                keyboard TEXT,
+                kind TEXT,
+                details TEXT,
+                created_at REAL,
+                expires_at REAL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                retry_at REAL NOT NULL DEFAULT 0,
+                refresh_needed INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS owner (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -171,11 +193,22 @@ def initialize(path):
                 anchor_id INTEGER,
                 anchor_date INTEGER
             );
+            CREATE TABLE IF NOT EXISTS bot_runtime (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                delivery_paused_until REAL NOT NULL DEFAULT 0
+            );
+            INSERT OR IGNORE INTO bot_runtime (singleton) VALUES (1);
         ''')
         db.execute('BEGIN IMMEDIATE')
         alert_columns = {column['name'] for column in db.execute('PRAGMA table_info(alerts)')}
-        if 'keyboard' not in alert_columns:
-            db.execute('ALTER TABLE alerts ADD COLUMN keyboard TEXT')
+        for column, definition in (
+            ('keyboard', 'TEXT'), ('kind', 'TEXT'), ('details', 'TEXT'), ('created_at', 'REAL'),
+            ('expires_at', 'REAL'), ('attempts', 'INTEGER NOT NULL DEFAULT 0'),
+            ('retry_at', 'REAL NOT NULL DEFAULT 0'), ('refresh_needed', 'INTEGER NOT NULL DEFAULT 0'),
+        ):
+            if column not in alert_columns:
+                db.execute(f'ALTER TABLE alerts ADD COLUMN {column} {definition}')
+        db.execute('CREATE INDEX IF NOT EXISTS alerts_retry ON alerts (retry_at)')
         clear_columns = {column['name'] for column in db.execute('PRAGMA table_info(chat_clear_requests)')}
         if 'anchor_id' not in clear_columns:
             db.execute('ALTER TABLE chat_clear_requests ADD COLUMN anchor_id INTEGER')
@@ -323,6 +356,42 @@ def clear_chat_messages(telegram, path, chat, message_ids):
         telegram.send(chat, 'Some messages could not be deleted. You can try /clear again or use Telegram’s Clear History option.')
 
 
+def alert_target(selection, result, now):
+    return ShowAvailability('', result.show or (selection.time if selection.time != '*' else ''),
+                            result.booking, result.row, result.seats, result.url, result.note, result.language,
+                            result.format, now.isoformat(), alternatives=result.alternatives,
+                            alternatives_checked=result.alternatives_checked, seat_category=result.seat_category,
+                            screen=result.screen)
+
+
+def alert_expiry(selection, clock):
+    if clock:
+        return datetime.fromisoformat(f'{selection.date}T{clock}').replace(tzinfo=IST).timestamp()
+    return datetime.fromisoformat(selection.date).replace(tzinfo=IST).timestamp() + 86400
+
+
+def render_alert(kind, number, selection, details, checked):
+    first, *other = details.shows
+    scope = '' if selection.any_row else ' in your row'
+    heading = {
+        'booking': '🎟 <b>Tickets available to book</b>',
+        'seats': f'💺 <b>Seats available{scope}</b>',
+        'restock': f'💺 <b>Seats available again{scope}</b>',
+        'nearby': '💺 <b>Seats available in nearby rows</b>',
+    }[kind]
+    note = first.note
+    if other:
+        slots = [' · '.join(value for value in (f'{show.show} IST', show.language[:40], show.format[:40], show.screen[:40])
+                            if value) for show in other[:7]]
+        if len(other) > len(slots):
+            slots.append(f'and {len(other) - len(slots)} more')
+        note = '\n'.join(filter(None, (note, 'Also available: ' + ', '.join(slots))))
+    result = Availability(first.booking, first.row, first.show, first.seats, first.url, note,
+                          first.language, first.format, source=details.source, seat_category=first.seat_category,
+                          alternatives=first.alternatives if kind != 'booking' else (), screen=first.screen)
+    return availability_message(f'{heading} · #{number}', selection, result, checked, show_booking=False)
+
+
 def save_result(path, watch_id, selection, result, now, revision=None):
     with database(path) as db:
         # Take the write lock before reading the alert flags and queuing a message.
@@ -351,8 +420,10 @@ def save_result(path, watch_id, selection, result, now, revision=None):
         row_alert = result.row == 'available' and (not watch['row_alert'] or row_restocked)
         last_known_row = result.row if result.row in KNOWN_ROW_STATES else watch['last_known_row']
         known_shows = json.loads(watch['known_shows'])
+        legacy_seats = watch['row_alert'] and not known_shows and previous and not previous.shows
         nearby_history = json.loads(watch['nearby_history'])
         nearby_alerts = []
+        first_seats = []
         restocked_shows = []
         if result.booking != 'unknown':
             for show in result.shows:
@@ -361,12 +432,15 @@ def save_result(path, watch_id, selection, result, now, revision=None):
                 last_row, last_checked, was_available = known_shows.get(show.key, (None, '', False))
                 if last_checked and datetime.fromisoformat(show.checked_at) <= datetime.fromisoformat(last_checked):
                     continue
-                if show.row == 'available' and last_row == 'unavailable' and was_available:
-                    restocked_shows.append(show)
+                if show.booking == 'open' and show.row == 'available':
+                    if was_available and last_row == 'unavailable':
+                        restocked_shows.append(show)
+                    elif not was_available and not (legacy_seats and previous.show == show.show and not row_restocked):
+                        first_seats.append(show)
                 known_shows[show.key] = (show.row, show.checked_at, was_available or show.row == 'available')
             candidates = [(show.key, show) for show in result.shows if show.alternatives or show.alternatives_checked]
             if not result.shows and (result.alternatives or result.alternatives_checked):
-                candidates.append(('selection', result))
+                candidates.append(('selection', alert_target(selection, result, now)))
             for key, show in candidates:
                 available = bool(show.alternatives)
                 if available and not nearby_history.get(key):
@@ -396,47 +470,34 @@ def save_result(path, watch_id, selection, result, now, revision=None):
             json.dumps(bookings), json.dumps(nearby_history), watch_id,
         ))
         notifications = []
-        if selection.alert_mode == 'seats':
-            booking_alert = False
-        if selection.alert_mode == 'booking':
-            row_alert = row_restocked = False
-            restocked_shows = nearby_alerts = []
-        restock_heading = '💺 <b>Seats available again in your row</b>'
-        for show in restocked_shows:
-            notifications.append((restock_heading, Availability(show.booking, show.row, show.show, show.seats,
-                                                                 show.url, show.note, show.language, show.format,
-                                                                 source=result.source, seat_category=show.seat_category,
-                                                                 screen=show.screen)))
-        restock_ids = {show.key for show in restocked_shows}
-        new_bookings = [show for show in new_bookings if show.key not in restock_ids]
-        if (not notifications and (booking_alert or row_alert)) or (booking_alert and new_bookings):
-            separate_booking = bool(notifications)
-            heading = '🎟 <b>Tickets available to book</b>' if separate_booking else restock_heading if row_restocked else (
-                '💺 <b>Seats available in your row</b>' if row_alert else '🎟 <b>Tickets available to book</b>'
-            )
-            availability = result
-            if new_bookings and (not row_alert or separate_booking):
-                show = new_bookings[0]
-                slots = ', '.join(dict.fromkeys(' '.join(value for value in (f'{item.show} IST', item.language, item.format) if value)
-                                                 for item in new_bookings[:8]))
-                availability = replace(result, show=show.show, row=show.row, seats=show.seats, url=show.url,
-                                       language=show.language, format=show.format, alternatives=show.alternatives,
-                                       seat_category=show.seat_category, screen=show.screen,
-                                       note=f'Newly bookable showtimes: {slots}.' if len(new_bookings) > 1 else show.note or result.note)
-            notifications.append((heading, availability))
-        for show in nearby_alerts:
-            if any(availability.show == show.show and availability.url == show.url and availability.alternatives
-                   for _, availability in notifications):
+        seats = []
+        if selection.alert_mode != 'booking':
+            seats = first_seats + restocked_shows
+            if row_alert and not seats and not result.shows:
+                seats = [alert_target(selection, result, now)]
+            if seats:
+                kind = 'restock' if not first_seats and (restocked_shows or row_restocked) else 'seats'
+                notifications.append((kind, seats))
+        if booking_alert and selection.alert_mode != 'seats':
+            seat_keys = {show.key for show in seats}
+            bookings_only = [show for show in new_bookings if show.key not in seat_keys]
+            if bookings_only or (not new_bookings and not seats):
+                notifications.append(('booking', bookings_only or [alert_target(selection, result, now)]))
+        if nearby_alerts and selection.alert_mode != 'booking':
+            notifications.append(('nearby', nearby_alerts))
+        queued = False
+        for kind, targets in notifications:
+            shows = tuple(show for show in targets if alert_expiry(selection, show.show) > now.timestamp())
+            if not shows:
                 continue
-            notifications.append(('💺 <b>Seats available in nearby rows</b>',
-                                  replace(result, show=show.show, row=show.row, seats=show.seats, url=show.url,
-                                          language=show.language, format=show.format, alternatives=show.alternatives,
-                                          seat_category=show.seat_category, screen=show.screen)))
-        for heading, availability in notifications:
-            message = availability_message(f'{heading} · #{watch["watch_number"]}', selection, availability,
-                                           now, show_booking=False)
-            db.execute('INSERT INTO alerts (watch, message, keyboard) VALUES (?, ?, ?)',
-                       (watch_id, message.text, json.dumps(message.keyboard)))
+            details = Availability('open', shows=shows, source=result.source)
+            message = render_alert(kind, watch['watch_number'], selection, details, now)
+            db.execute('''INSERT INTO alerts (watch, message, keyboard, kind, details, created_at, expires_at)
+                          VALUES (?, ?, ?, ?, ?, ?, ?)''',
+                       (watch_id, message.text, json.dumps(message.keyboard), kind, json.dumps(asdict(details)), now.timestamp(),
+                        max(alert_expiry(selection, show.show) for show in shows)))
+            queued = True
+        return queued
 
 
 def watch_deadline(selection, now, result=None):
@@ -450,22 +511,43 @@ def watch_deadline(selection, now, result=None):
     return deadline
 
 
+def awaiting_booking(selection, result):
+    return (selection.alert_mode != 'seats' and
+            (result is None or result.booking in ('waiting', 'unconfirmed', 'unknown')))
+
+
 class Monitor:
-    def __init__(self, path, telegram, feeds, interval, wake, shutdown):
+    def __init__(self, path, telegram, feeds, interval, wake, shutdown, *, booking_interval=BOOKING_POLL_SECONDS,
+                 district_seat_interval=DISTRICT_SEAT_POLL_SECONDS, district_seat_maps=None):
         self.path = path
         self.telegram = telegram
         self.feeds = feeds
         self.interval = interval
+        self.booking_interval = booking_interval
+        self.district_seat_interval = district_seat_interval
+        self.district_seat_maps = district_seat_maps
         self.wake = wake
         self.shutdown = shutdown
         self.next_check = {}
+        self.last_check_started = {}
         self.cooldown = {}
         self.layout_offset = {}
         self.resolved_listings = {}
         self.public_snapshots = PublicSnapshots()
-        self.next_delivery = 0
+        self.alert_ready = threading.Event()
+        self.last_monitor_cycle = None
+        self.last_delivery_cycle = None
 
-    def check(self, watch_id, selection, revision=0, latest=None, *, batch=None):
+    def record(self, key, selection, result, source_label, now):
+        if expiry(selection, now):
+            return
+        if selection.source_link and (not result.url or selection.session_id and result.booking in ('unconfirmed', 'unknown')):
+            result = replace(result, url=selection.source_link)
+        watch_id, revision = key
+        if save_result(self.path, watch_id, selection, replace(result, source=result.source or source_label), now, revision):
+            self.alert_ready.set()
+
+    def check(self, watch_id, selection, revision=0, latest=None, *, batch=None, defer_seats=False):
         now = datetime.now(IST)
         if expiry(selection, now):
             return
@@ -473,9 +555,20 @@ class Monitor:
         source = self.source_key(selection)
         source_label = 'Configured availability feed' if feed else ('seats.movie (BookMyShow)' if source == 'bms' else 'District public listing')
         key = (watch_id, revision)
+        started = monotonic()
         due = max(self.next_check.get(key, 0), self.cooldown.get(source, 0))
-        if monotonic() < due:
+        if started < due:
             return
+        previous = stored_availability(latest) if latest else None
+        waiting = awaiting_booking(selection, previous)
+        public_seat_maps = selection.alert_mode != 'booking' and (
+            source == 'bms' or (source == 'district' and self.district_seat_maps is not None))
+        listing_only = defer_seats and waiting and public_seat_maps
+        self.last_check_started[key] = started
+
+        def record_opening(result):
+            self.record(key, selection, result, source_label, datetime.now(IST))
+
         try:
             if feed:
                 result = batch.get(selection) if batch is not None else None
@@ -484,36 +577,49 @@ class Monitor:
                     if batch is not None:
                         batch[selection] = result
             else:
-                result = self.check_public(selection, key, now, latest)
+                result = self.check_public(selection, key, now, previous, include_seats=public_seat_maps and not listing_only,
+                                           on_opening=record_opening if waiting else None)
         except SourceError as error:
             result = Availability('unknown', url=selection.source_link or selection.url, note=str(error))
             if error.retry_after:
                 self.cooldown[source] = monotonic() + error.retry_after
         completed = datetime.now(IST)
-        if not expiry(selection, completed):
-            if selection.source_link and (not result.url or selection.session_id and result.booking in ('unconfirmed', 'unknown')):
-                result = replace(result, url=selection.source_link)
-            save_result(self.path, watch_id, selection, replace(result, source=source_label), completed, revision)
+        self.record(key, selection, result, source_label, completed)
+        if listing_only and result.booking == 'open':
+            return True
         delay = self.poll_delay(selection, completed, result)
-        self.next_check[key] = monotonic() + delay
+        self.next_check[key] = started + delay
+        return False
 
     def source_key(self, selection):
         platform = selection.platform
         return f'{platform}-feed' if platform in self.feeds else platform
 
     def poll_delay(self, selection, now, result):
-        minimum = self.interval if selection.platform in self.feeds else max(self.interval, 60)
+        public = selection.platform not in self.feeds
+        if awaiting_booking(selection, result):
+            return max(self.booking_interval, PUBLIC_POLL_SECONDS) if public else self.booking_interval
+        if selection.platform == 'district' and selection.alert_mode != 'booking':
+            if not public:
+                return self.district_seat_interval
+            if self.district_seat_maps is not None:
+                return max(self.district_seat_interval, PUBLIC_POLL_SECONDS)
+        minimum = max(self.interval, PUBLIC_POLL_SECONDS) if public else self.interval
+        if (public and selection.platform == 'bms' and selection.alert_mode != 'booking' and result is not None
+                and result.booking in ('open', 'sold_out') and result.row != 'available'):
+            return minimum
         hours = (watch_deadline(selection, now, result) - now).total_seconds() / 3600
         factor = 1 if hours <= 2 else 2 if hours <= 24 else 5 if hours <= 72 else 15
         return max(minimum, min(900, minimum * factor))
 
-    def check_public(self, selection, key, now, latest):
+    def check_public(self, selection, key, now, previous, *, include_seats, on_opening):
         if not selection.url:
             resolved = self.resolved_listings.get(key)
             if resolved is None:
                 platform = selection.platform
                 field = 'theatre' if platform == 'bms' else 'movie'
-                candidates = listing_directory(platform, city_slug(platform, selection.listing_city), int(monotonic()) // 300)
+                candidates = listing_directory(platform, city_slug(platform, selection.listing_city),
+                                               int(monotonic()) // PUBLIC_POLL_SECONDS)
                 code = selection.cinema_id.lower() if platform == 'bms' else next(iter(selection.movie_ids), '')
                 if code:
                     listing = next((item for item in candidates if item.code == code), None)
@@ -525,13 +631,20 @@ class Monitor:
                 self.resolved_listings[key] = resolved
             selection = resolved
         if selection.platform == 'district':
-            return check_district(selection, now, cache=DISTRICT_PAGES)
+            result = check_district(selection, now, cache=DISTRICT_PAGES, on_opening=on_opening)
+            if include_seats and self.district_seat_maps is not None and result.booking == 'open':
+                offset = self.layout_offset.get(key, 0)
+                result = self.district_seat_maps.check(selection, result, previous.shows if previous else (), offset,
+                                                       self.poll_delay(selection, now, result))
+                self.layout_offset[key] = offset + MAPS_PER_CHECK
+            return result
 
         offset = self.layout_offset.get(key, 0)
-        previous = stored_availability(latest) if latest else Availability('unknown')
-        result, retry_after = check_bookmyshow(selection, now, offset, previous=previous.shows,
-                                              poll_seconds=self.poll_delay(selection, now, previous), cache=self.public_snapshots)
-        self.layout_offset[key] = offset + MAPS_PER_CHECK
+        result, retry_after = check_bookmyshow(selection, now, offset, previous=previous.shows if previous else (),
+                                              poll_seconds=self.poll_delay(selection, now, previous), cache=self.public_snapshots,
+                                              include_seats=include_seats)
+        if include_seats and result.booking == 'open':
+            self.layout_offset[key] = offset + MAPS_PER_CHECK
         if retry_after:
             self.cooldown[selection.platform] = monotonic() + retry_after
         return result
@@ -547,62 +660,195 @@ class Monitor:
                 continue
             resolved = self.resolved_listings.get(key, selection)
             path = urlsplit(resolved.url).path.rstrip('/') if resolved.url else city_slug(selection.platform, selection.listing_city)
-            group = (source, selection.date, path) if selection.platform not in self.feeds else (source, selection)
             latest = stored_availability(watch['latest']) if watch['latest'] else None
+            page = (source, selection.date, path) if selection.platform not in self.feeds else (source, selection)
+            group = (not awaiting_booking(selection, latest), page)
             deadline = watch_deadline(selection, now, latest)
             pending.setdefault(group, []).append((deadline, key, selection, watch['latest']))
-        for group in sorted(pending.values(), key=lambda group: min(item[0] for item in group)):
+        for _, group in sorted(pending.items(), key=lambda entry: (entry[0][0], min(item[0] for item in entry[1]))):
             yield sorted(group, key=lambda item: item[:2])
 
     def deliver(self):
-        if monotonic() < self.next_delivery:
-            return
+        now = datetime.now(IST)
+        tick = now.timestamp()
         with database(self.path) as db:
-            pending = db.execute('''SELECT alerts.id, alerts.message, alerts.keyboard, watches.chat, watches.selection,
-                                           watches.source_identity
-                                    FROM alerts JOIN watches ON watches.id = alerts.watch WHERE watches.paused = 0
-                                    ORDER BY alerts.id''').fetchall()
-        for alert in pending:
+            db.execute('DELETE FROM alerts WHERE expires_at <= ?', (tick,))
+            paused_until = db.execute('SELECT delivery_paused_until FROM bot_runtime WHERE singleton = 1').fetchone()[0]
+            if paused_until > tick:
+                return paused_until - tick
+            pending = db.execute('''SELECT alerts.id FROM alerts JOIN watches ON watches.id = alerts.watch
+                                    WHERE watches.paused = 0 AND retry_at <= ? ORDER BY alerts.id''', (tick,)).fetchall()
+        for pending_alert in pending:
             if self.shutdown.is_set():
                 return
             with database(self.path) as db:
-                queued = db.execute('''SELECT 1 FROM alerts JOIN watches ON watches.id = alerts.watch
-                                       WHERE alerts.id = ? AND watches.paused = 0''', (alert['id'],)).fetchone()
-            if not queued:
+                alert = db.execute('''SELECT alerts.*, watches.chat, watches.watch_number, watches.selection,
+                                             watches.source_identity, watches.latest
+                                      FROM alerts JOIN watches ON watches.id = alerts.watch
+                                      WHERE alerts.id = ? AND watches.paused = 0''', (pending_alert['id'],)).fetchone()
+            if alert is None:
                 continue
             selection = Selection(**(json.loads(alert['selection']) | json.loads(alert['source_identity'])))
-            if not expiry(selection, datetime.now(IST)):
-                message = alert['message']
-                if alert['keyboard'] is not None:
-                    message = TelegramMessage(message, json.loads(alert['keyboard']))
+            now = datetime.now(IST)
+            message, remaining = self.delivery_message(alert, selection, now)
+            if message:
                 try:
                     self.telegram.send(alert['chat'], message)
                 except TelegramError as error:
-                    logging.warning('%s', error)
-                    self.next_delivery = monotonic() + max(10, error.retry_after)
-                    return
+                    logging.warning('Alert #%s delivery failed: %s', alert['id'], error)
+                    if error.code not in (400, 403):
+                        attempts = alert['attempts'] + 1
+                        delay = max(min(300, 10 * 2 ** min(attempts - 1, 5)), error.retry_after)
+                        retry_at = datetime.now(IST).timestamp() + delay
+                        with database(self.path) as db:
+                            db.execute('UPDATE alerts SET attempts = ?, retry_at = ? WHERE id = ?',
+                                       (attempts, retry_at, alert['id']))
+                            if error.code == 429:
+                                db.execute('UPDATE bot_runtime SET delivery_paused_until = ? WHERE singleton = 1',
+                                           (retry_at,))
+                        if error.code == 429:
+                            return delay
+                        continue
+                    remaining = None
             with database(self.path) as db:
-                db.execute('DELETE FROM alerts WHERE id = ?', (alert['id'],))
+                if remaining:
+                    kind, details = remaining
+                    db.execute('''UPDATE alerts SET kind = ?, details = ?, expires_at = ?, retry_at = ?, attempts = 0,
+                                  refresh_needed = 1 WHERE id = ?''',
+                               (kind, json.dumps(asdict(details)), max(alert_expiry(selection, show.show) for show in details.shows),
+                                now.timestamp() + 10, alert['id']))
+                else:
+                    db.execute('DELETE FROM alerts WHERE id = ?', (alert['id'],))
+            if remaining and not alert['refresh_needed']:
+                self.wake.set()
+        with database(self.path) as db:
+            next_retry = db.execute('''SELECT min(retry_at) FROM alerts JOIN watches ON watches.id = alerts.watch
+                                       WHERE watches.paused = 0''').fetchone()[0]
+        return max(0, next_retry - datetime.now(IST).timestamp()) if next_retry is not None else None
+
+    def delivery_message(self, alert, selection, now):
+        if expiry(selection, now):
+            return None, None
+        tick = now.timestamp()
+        kind = alert['kind']
+        created_at = alert['created_at'] or 0
+        if alert['details']:
+            details = stored_availability(alert['details'])
+        else:
+            # Older alerts only stored rendered text. Recover an identifiable seat alert for rechecking.
+            match = re.search(r'(?m)^📅 [^\n]+ · ((?:[01][0-9]|2[0-3]):[0-5][0-9]) IST$', alert['message'])
+            clock = match[1] if match else selection.time if selection.time != '*' else ''
+            if alert_expiry(selection, clock) <= tick:
+                return None, None
+            heading = alert['message'].partition('\n')[0]
+            kind = next((name for label, name in (('Seats available in nearby rows', 'nearby'),
+                                                 ('Seats available again', 'restock'), ('Seats available', 'seats'))
+                         if label in heading), None)
+            keyboard = json.loads(alert['keyboard']) if alert['keyboard'] is not None else None
+            if not kind or not clock:
+                return TelegramMessage(alert['message'], keyboard) if keyboard is not None else alert['message'], None
+            url = next((button['url'] for row in keyboard or () for button in row if 'url' in button), '')
+            details = Availability('open', shows=(ShowAvailability('', clock, 'open', url=url),))
+        targets = [show for show in details.shows if alert_expiry(selection, show.show) > tick]
+        ready, waiting = [], []
+        latest = stored_availability(alert['latest']) if alert['latest'] else None
+        if latest and latest.booking != 'unknown':
+            current = {(show.key, show.show): show for show in latest.shows}
+            if not latest.shows:
+                show = replace(alert_target(selection, latest, now), checked_at=latest.verified_at)
+                current[('', show.show)] = show
+        else:
+            current = {}
+        cutoff = tick - SEAT_ALERT_FRESH_SECONDS
+        for target in targets:
+            if kind == 'booking' or (not alert['refresh_needed'] and created_at >= cutoff):
+                ready.append(target)
+                continue
+            show = current.get((target.key, target.show))
+            if not show and not target.key:
+                same_time = [show for show in current.values() if show.show == target.show]
+                matches = [show for show in same_time if target.url and target.url == show.url] or same_time
+                if len(matches) == 1:
+                    show = matches[0]
+            if not show or not show.checked_at or datetime.fromisoformat(show.checked_at).timestamp() < cutoff:
+                waiting.append(target)
+            elif show.booking == 'open':
+                if kind == 'nearby':
+                    available, verified = bool(show.alternatives), show.alternatives_checked
+                else:
+                    available, verified = show.row == 'available', show.row in KNOWN_ROW_STATES
+                if available:
+                    ready.append(show)
+                elif not verified:
+                    waiting.append(target)
+            elif show.booking != 'sold_out':
+                waiting.append(target)
+        remaining = (kind, replace(details, shows=tuple(waiting))) if waiting else None
+        if not ready:
+            return None, remaining
+        if kind != 'booking' and (alert['refresh_needed'] or created_at < cutoff):
+            checked = min(datetime.fromisoformat(show.checked_at) for show in ready)
+        else:
+            checked = datetime.fromtimestamp(created_at, IST)
+        message = render_alert(kind, alert['watch_number'], selection, replace(details, shows=tuple(ready)), checked)
+        return message, remaining
+
+    def run_delivery(self):
+        while True:
+            self.alert_ready.clear()
+            if self.shutdown.is_set():
+                return
+            try:
+                retry = self.deliver()
+                self.last_delivery_cycle = datetime.now(IST)
+            except sqlite3.Error:
+                logging.exception('Could not read or update queued alerts')
+                retry = 2
+            self.alert_ready.wait(30 if retry is None else min(retry, 30))
 
     def run(self):
+        try:
+            self.run_checks()
+        finally:
+            if self.district_seat_maps is not None:
+                self.district_seat_maps.close()
+
+    def run_checks(self):
         while not self.shutdown.is_set():
             self.wake.clear()
             try:
-                self.deliver()
                 with database(self.path) as db:
                     watches = db.execute('SELECT id, selection, revision, latest, source_identity FROM watches '
                                          'WHERE paused = 0 ORDER BY id').fetchall()
+                    refresh = {row['watch'] for row in db.execute('SELECT DISTINCT watch FROM alerts WHERE refresh_needed = 1')}
                 active = {(watch['id'], watch['revision']) for watch in watches}
                 self.next_check = {watch_id: due for watch_id, due in self.next_check.items() if watch_id in active}
+                self.last_check_started = {key: started for key, started in self.last_check_started.items() if key in active}
                 self.layout_offset = {watch_id: offset for watch_id, offset in self.layout_offset.items() if watch_id in active}
                 self.resolved_listings = {key: selection for key, selection in self.resolved_listings.items() if key in active}
+                for watch in watches:
+                    key = (watch['id'], watch['revision'])
+                    if watch['id'] not in refresh or key not in self.next_check:
+                        continue
+                    platform = json.loads(watch['selection'])['platform']
+                    interval = self.district_seat_interval if platform == 'district' else self.interval
+                    if platform not in self.feeds:
+                        interval = max(interval, PUBLIC_POLL_SECONDS)
+                    self.next_check[key] = min(self.next_check[key], self.last_check_started[key] + interval)
+                # Confirm openings for all due watches before fetching their seat maps.
+                seat_checks = []
                 for group in self.due_groups(watches, datetime.now(IST)):
                     batch = {}
                     for _, (watch_id, revision), selection, latest in group:
                         if self.shutdown.is_set():
                             return
-                        self.check(watch_id, selection, revision, latest, batch=batch)
-                        self.deliver()
+                        if self.check(watch_id, selection, revision, latest, batch=batch, defer_seats=True):
+                            seat_checks.append((watch_id, selection, revision, latest))
+                for watch in seat_checks:
+                    if self.shutdown.is_set():
+                        return
+                    self.check(*watch)
+                self.last_monitor_cycle = datetime.now(IST)
             except sqlite3.Error:
                 logging.exception('Could not read or update ticket watches')
             self.wake.wait(2)
@@ -716,7 +962,7 @@ def draft_reply(db, chat, draft, text, feeds, wake, *, is_button=False, message_
     if is_button and text == 'pick-screen' and field in ('time', 'row'):
         return update_draft(db, chat, answers, feeds, message_id, edit_field='screen')
     if field in ('options', 'seat-options'):
-        choices = WATCH_SEAT_EDITS if field == 'seat-options' else WATCH_EDITS if editing_watch is not None else WATCH_PREFERENCES
+        choices = watch_edit_choices(field, answers, editing_watch is not None)
         if is_button and text == 'review-draft':
             return update_draft(db, chat, answers, feeds, message_id)
         if is_button and text.startswith('edit-') and text[5:] in {value for _, value in choices}:
@@ -796,6 +1042,8 @@ def draft_reply(db, chat, draft, text, feeds, wake, *, is_button=False, message_
         answers.pop(field, None)
     else:
         answers[field] = value
+    if field == 'row' and value == ANY_ROW:
+        answers.pop('nearby_rows', None)
     if picked_cinema is not None:
         if answers['platform'] == 'bms':
             answers['cinema_id'] = picked_cinema.code.upper()
@@ -873,6 +1121,7 @@ def handle_watch_callback(path, chat, data, feeds, wake):
         reply = draft_reply(db, chat, draft, action, feeds, wake, is_button=True)
         edit = field in ('date', 'time') and action in ('today', 'tomorrow', '*', 'back', 'cancel')
         edit = edit or field in ('seat_category', 'screen', 'row-picker') or action in ('seat-category', 'pick-row', 'pick-screen')
+        edit = edit or (field == 'row' and action == ANY_ROW)
         return reply, '', edit
 
 
@@ -921,27 +1170,66 @@ def change_watch(db, watch, action, feeds, wake):
 
 
 def handle_manage_callback(path, chat, data, feeds, wake):
-    match = re.fullmatch(r'manage:([0-9]{1,18}):(edit|seats|pause|resume|shows-([0-9]{1,4}))', data)
-    if not match:
+    page = re.fullmatch(r'list:([0-9]{1,4})', data)
+    match = re.fullmatch(r'manage:([0-9]{1,18}):(status|edit|seats|pause|resume|shows-([0-9]{1,4}))', data)
+    if not (match or page):
         return '', '', False
     with database(path) as db:
-        db.execute('BEGIN IMMEDIATE')
+        if match and match[2] in ('edit', 'seats', 'pause', 'resume'):
+            db.execute('BEGIN IMMEDIATE')
         if not registered_chat(db, chat):
             return '', '', False
+        if page:
+            return active_watch_list(db, chat, datetime.now(IST), int(page[1])), '', True
         watch = db.execute('SELECT * FROM watches WHERE id = ? AND chat = ?', (int(match[1]), chat)).fetchone()
         if watch is None:
             return '', 'This watch is no longer available.', False
         if match[3] is not None:
             return watch_status(watch, datetime.now(IST), int(match[3])), '', True
+        if match[2] == 'status':
+            return watch_status(watch, datetime.now(IST)), '', True
         reply = change_watch(db, watch, match[2], feeds, wake)
         return ('', reply, False) if isinstance(reply, str) else (reply, '', True)
 
 
-def handle_command(path, chat, text, passphrase, feeds, wake, *, message_id=None, reply_to_message=None, invite_code=''):
+def active_watch_list(db, chat, now, page=0):
+    watches = db.execute('SELECT id, watch_number, selection, source_identity, paused FROM watches '
+                         'WHERE chat = ? ORDER BY watch_number DESC', (chat,)).fetchall()
+    active = []
+    for watch in watches:
+        selection = Selection(**(json.loads(watch['selection']) | json.loads(watch['source_identity'])))
+        if not expiry(selection, now):
+            active.append((watch['id'], watch['watch_number'], selection, bool(watch['paused'])))
+    if not active:
+        return TelegramMessage('<b>No active watches</b>\n\nSend /watch to set one up.')
+    return watch_list(active, page)
+
+
+def health_message(db, monitor, now):
+    pending, oldest = db.execute('SELECT count(*), min(created_at) FROM alerts').fetchone()
+    queue = f'{pending} pending'
+    if oldest is not None:
+        minutes = max(0, int((now.timestamp() - oldest) / 60))
+        queue += f' · oldest {minutes} min'
+
+    def cycle_label(checked):
+        return f'{checked:%d %b %Y · %H:%M:%S IST}' if checked else 'Starting'
+    return TelegramMessage('\n'.join((
+        '<b>Bot health</b>',
+        f'Monitoring cycle · {cycle_label(monitor.last_monitor_cycle)}',
+        f'Delivery cycle · {cycle_label(monitor.last_delivery_cycle)}',
+        f'Alert queue · {queue}',
+    )))
+
+
+def handle_command(path, chat, text, passphrase, feeds, wake, *, message_id=None, reply_to_message=None, invite_code='',
+                   monitor=None):
     command, _, argument = text.strip().partition(' ')
     command = command.partition('@')[0].lower()
     argument = argument.strip()
     with database(path) as db:
+        if command == '/start':
+            db.execute('BEGIN IMMEDIATE')
         owner = db.execute('SELECT chat FROM owner').fetchone()
         if owner is None:
             if command != '/start' or not hmac.compare_digest(argument.encode(), passphrase.encode()):
@@ -958,6 +1246,8 @@ def handle_command(path, chat, text, passphrase, feeds, wake, *, message_id=None
             return HELP
         if command in ('/start', '/help'):
             return HELP
+        if command == '/health':
+            return health_message(db, monitor, datetime.now(IST)) if owner['chat'] == chat and monitor is not None else ''
 
         if command == '/clear':
             nonce = token_hex(8)
@@ -1003,16 +1293,7 @@ def handle_command(path, chat, text, passphrase, feeds, wake, *, message_id=None
             return save_watch(db, chat, parse_watch(argument, now.date()), now, feeds, wake)
 
         if command == '/list':
-            watches = db.execute('SELECT watch_number, selection, source_identity, paused FROM watches '
-                                 'WHERE chat = ? ORDER BY watch_number DESC',
-                                 (chat,)).fetchall()
-            selections = [(watch['watch_number'], Selection(**(json.loads(watch['selection']) | json.loads(watch['source_identity']))),
-                           bool(watch['paused']))
-                          for watch in watches]
-            active = [(number, selection, paused) for number, selection, paused in selections if not expiry(selection, now)]
-            if not active:
-                return TelegramMessage('<b>No active watches</b>\n\nSend /watch to set one up.')
-            return watch_list(active)
+            return active_watch_list(db, chat, now)
 
         if command not in ('/status', '/stop', '/edit', '/pause', '/resume'):
             return 'Use /help to see the available commands.'
@@ -1039,6 +1320,13 @@ def handle_command(path, chat, text, passphrase, feeds, wake, *, message_id=None
         return change_watch(db, watch, command[1:], feeds, wake)
 
 
+def poll_setting(values, name, default):
+    seconds = values.get(name, str(default))
+    if not re.fullmatch(r'[0-9]{1,4}', seconds) or not 15 <= int(seconds) <= 3600:
+        raise ValueError(f'Set {name} to a number from 15 to 3600.')
+    return int(seconds)
+
+
 def load_settings():
     values = {}
     config = ROOT / '.env'
@@ -1057,9 +1345,12 @@ def load_settings():
     invite = values.get('BOT_BETA_INVITE_CODE', '')
     if invite and (len(invite) < 16 or invite == passphrase):
         raise ValueError('Use a separate beta invite code of at least 16 characters.')
-    seconds = values.get('POLL_SECONDS', '60')
-    if not re.fullmatch(r'[0-9]{1,4}', seconds) or not 15 <= int(seconds) <= 3600:
-        raise ValueError('Set POLL_SECONDS to a number from 15 to 3600.')
+    seconds = poll_setting(values, 'POLL_SECONDS', PUBLIC_POLL_SECONDS)
+    booking_seconds = poll_setting(values, 'BOOKING_POLL_SECONDS', BOOKING_POLL_SECONDS)
+    district_seat_seconds = poll_setting(values, 'DISTRICT_SEAT_POLL_SECONDS', DISTRICT_SEAT_POLL_SECONDS)
+    district_browser = values.get('DISTRICT_BROWSER', 'msedge' if os.name == 'nt' else 'chromium').strip().lower()
+    if district_browser not in ('msedge', 'chrome', 'chromium', 'off'):
+        raise ValueError('Set DISTRICT_BROWSER to msedge, chrome, chromium, or off.')
     feeds = {}
     for platform, prefix in {'bms': 'BOOKMYSHOW', 'district': 'DISTRICT'}.items():
         endpoint = values.get(f'{prefix}_FEED_URL', '')
@@ -1068,7 +1359,7 @@ def load_settings():
             if parts.scheme != 'https' or not parts.hostname or parts.username is not None or parts.query or parts.fragment:
                 raise ValueError(f'{prefix}_FEED_URL must be an HTTPS URL without credentials, a query or a fragment.')
             feeds[platform] = (endpoint, values.get(f'{prefix}_FEED_TOKEN', ''))
-    return token, passphrase, int(seconds), feeds, invite
+    return token, passphrase, seconds, booking_seconds, district_seat_seconds, district_browser, feeds, invite
 
 
 @lru_cache(maxsize=64)
@@ -1078,6 +1369,31 @@ def lookup_showtimes(selection, _minute):
     if selection.platform == 'bms':
         return bookmyshow_showtime_options(selection, now)
     return district_showtime_options(selection, now, cache=DISTRICT_PAGES)
+
+
+@lru_cache(maxsize=64)
+def feed_showtimes(selection, feed, _minute):
+    now = datetime.now(IST)
+    query = replace(selection, row=ANY_ROW, count=1, adjacent=False, nearby_rows=(), seat_category='',
+                    max_seat_price=None)
+    result = check_feed(query, *feed, now)
+    shows = result.shows or (result,)
+    slots = tuple(dict.fromkeys(ShowtimeSlot(show.show, show.screen, show.language, show.format) for show in shows
+                               if show.booking in ('open', 'sold_out', 'waiting') and show.show
+                               and time_in_future(selection.date, show.show, now)))
+    return ShowtimeOptions(tuple(sorted({slot.clock for slot in slots})), sessions=slots)
+
+
+def showtime_options(selection, feed, minute):
+    if feed:
+        try:
+            options = feed_showtimes(selection, feed, minute)
+            if options.times or not selection.url:
+                return options
+        except SourceError:
+            if not selection.url:
+                raise
+    return lookup_showtimes(selection, minute)
 
 
 @lru_cache(maxsize=64)
@@ -1108,20 +1424,15 @@ def lookup_seat_rows(selection, feed, _minute):
 
 @lru_cache(maxsize=64)
 def lookup_screens(selection, feed, minute):
-    if selection.url:
+    if not (selection.url or feed):
+        return ()
+    slots = showtime_options(selection, feed, minute).sessions
+    if feed and selection.url and not any(slot.screen for slot in slots):
         try:
-            slots = lookup_showtimes(selection, minute).sessions
+            return lookup_showtimes(selection, minute).sessions
         except SourceError:
-            if not feed:
-                raise
-            slots = ()
-        if any(slot.screen for slot in slots) or not feed:
-            return slots
-    if feed:
-        result = check_feed(selection, *feed, datetime.now(IST))
-        return tuple(ShowtimeSlot(show.show, show.screen, show.language, show.format) for show in result.shows
-                     if show.screen)
-    return ()
+            pass
+    return slots
 
 
 def resolve_watch_picker(path, chat, request, feeds, wake):
@@ -1182,7 +1493,7 @@ def resolve_listing(path, chat, request, feeds):
     city = city_slug(platform, answers.get('booking_region') or answers['city'])
     field = 'theatre' if platform == 'bms' else 'movie'
     try:
-        candidates = listing_directory(platform, city, int(monotonic()) // 300)
+        candidates = listing_directory(platform, city, int(monotonic()) // PUBLIC_POLL_SECONDS)
     except SourceError:
         if not answers.get('source_link'):
             return listing_question(request, feeds, error='The listing directory could not be reached. You can try again.')
@@ -1237,12 +1548,12 @@ def resolve_theatre_picker(path, chat, request, feeds, wake):
     answers = request.answers
     platform = answers['platform']
     city = city_slug(platform, answers.get('booking_region') or answers['city'])
-    period = int(monotonic()) // 300
+    tick = int(monotonic())
     try:
         if platform == 'bms':
-            theatres = listing_directory(platform, city, period)
+            theatres = listing_directory(platform, city, tick // PUBLIC_POLL_SECONDS)
         else:
-            theatres = district_theatre_directory(city, period)
+            theatres = district_theatre_directory(city, tick // 300)
     except SourceError:
         return theatre_picker(request, error='The theatre directory could not be reached.')
     if answers.get('session_id') and answers.get('cinema_id') and 'theatre' not in answers:
@@ -1275,7 +1586,7 @@ def save_listing_draft(path, chat, request, feeds, answers):
         return update_draft(db, chat, answers, feeds, request.message_id)
 
 
-def handle_update(telegram, path, update, passphrase, feeds, wake, *, invite_code=''):
+def handle_update(telegram, path, update, passphrase, feeds, wake, *, invite_code='', monitor=None):
     callback = update.get('callback_query')
     edit_message_id = None
     messages_to_clear = None
@@ -1298,7 +1609,7 @@ def handle_update(telegram, path, update, passphrase, feeds, wake, *, invite_cod
                     notice = 'This confirmation has expired. Send /clear to start again.'
             else:
                 remember_chat_message(path, chat['id'], callback_message)
-                callback_handler = handle_manage_callback if data.startswith('manage:') else handle_watch_callback
+                callback_handler = handle_manage_callback if data.startswith(('manage:', 'list:')) else handle_watch_callback
                 reply, notice, edit = callback_handler(path, chat['id'], data, feeds, wake)
                 if edit:
                     edit_message_id = callback_message.get('message_id')
@@ -1324,7 +1635,7 @@ def handle_update(telegram, path, update, passphrase, feeds, wake, *, invite_cod
         try:
             reply = handle_command(path, chat['id'], text, passphrase, feeds, wake,
                                    message_id=message.get('message_id'), reply_to_message=message.get('reply_to_message'),
-                                   invite_code=invite_code)
+                                   invite_code=invite_code, monitor=monitor)
         except ValueError as error:
             reply = str(error)
         remember_chat_message(path, chat['id'], message)
@@ -1337,7 +1648,7 @@ def handle_update(telegram, path, update, passphrase, feeds, wake, *, invite_cod
     if isinstance(reply, ShowtimeRequest):
         now = datetime.now(IST)
         try:
-            options = lookup_showtimes(reply.selection, int(monotonic()) // 60)
+            options = showtime_options(reply.selection, feeds.get(reply.selection.platform), int(monotonic()) // 60)
             remember_draft_identity(path, chat['id'], reply, options)
             times = tuple(clock for clock in options.times if time_in_future(reply.selection.date, clock, now))
             lookup_failed = False
@@ -1352,33 +1663,93 @@ def handle_update(telegram, path, update, passphrase, feeds, wake, *, invite_cod
             telegram.edit(chat['id'], edit_message_id, reply)
 
 
-def receive(telegram, path, passphrase, feeds, wake, invite_code=''):
+def receive(telegram, path, passphrase, feeds, wake, invite_code='', *, shutdown=None, monitor=None):
+    shutdown = shutdown if shutdown is not None else threading.Event()
     offset = 0
-    while True:
+    ordered = deque()
+    seen = set()
+    completed = set()
+    waiting = {}
+    running = {}
+
+    def process(update):
         try:
-            updates = telegram.call('getUpdates', {
-                'offset': offset, 'timeout': 25, 'allowed_updates': ['message', 'callback_query'],
-            }, timeout=35)
+            handle_update(telegram, path, update, passphrase, feeds, wake, invite_code=invite_code, monitor=monitor)
         except TelegramError as error:
-            if error.code in (401, 404, 409):
-                raise
             logging.warning('%s', error)
-            sleep(max(3, error.retry_after))
-            continue
-        for update in updates:
+            if error.retry_after:
+                shutdown.wait(error.retry_after)
+
+    with ThreadPoolExecutor(max_workers=CHAT_WORKERS, thread_name_prefix='telegram-chat') as executor:
+        while not shutdown.is_set():
+            for chat, (update_id, future) in list(running.items()):
+                if future.done():
+                    future.result()
+                    completed.add(update_id)
+                    del running[chat]
+            # Confirm only a completed prefix. Telegram can replay unfinished commands after a restart.
+            while ordered and ordered[0] in completed:
+                update_id = ordered.popleft()
+                completed.remove(update_id)
+                seen.remove(update_id)
+                offset = update_id + 1
+            for chat in list(waiting):
+                if chat in running or len(running) >= CHAT_WORKERS:
+                    continue
+                update = waiting[chat].popleft()
+                running[chat] = (update['update_id'], executor.submit(process, update))
+                if not waiting[chat]:
+                    del waiting[chat]
+            if len(ordered) >= 100:
+                shutdown.wait(0.5)
+                continue
+            busy = bool(ordered)
             try:
-                handle_update(telegram, path, update, passphrase, feeds, wake, invite_code=invite_code)
+                updates = telegram.call('getUpdates', {
+                    'offset': offset, 'timeout': 0 if busy else 25, 'limit': 100,
+                    'allowed_updates': ['message', 'callback_query'],
+                }, timeout=12 if busy else 35)
             except TelegramError as error:
+                if error.code in (401, 404, 409):
+                    raise
                 logging.warning('%s', error)
-                if error.retry_after:
-                    sleep(error.retry_after)
-            offset = update['update_id'] + 1
+                shutdown.wait(max(3, error.retry_after))
+                continue
+            received = False
+            for update in updates:
+                update_id = update['update_id']
+                if update_id < offset or update_id in seen:
+                    continue
+                message = update.get('message') or update.get('callback_query', {}).get('message') or {}
+                chat = message.get('chat', {}).get('id')
+                waiting.setdefault(chat, deque()).append(update)
+                ordered.append(update_id)
+                seen.add(update_id)
+                received = True
+            if busy and not received:
+                shutdown.wait(0.5)
+
+
+def supervise_worker(name, run, shutdown, wake, alert_ready, failures):
+    try:
+        run()
+    except BaseException:
+        logging.exception('%s worker failed', name)
+        failures.put(name)
+    else:
+        if shutdown.is_set():
+            return
+        logging.error('%s worker stopped unexpectedly', name)
+        failures.put(name)
+    shutdown.set()
+    wake.set()
+    alert_ready.set()
 
 
 def main():
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     try:
-        token, passphrase, interval, feeds, invite_code = load_settings()
+        token, passphrase, interval, booking_interval, district_seat_interval, district_browser, feeds, invite_code = load_settings()
     except ValueError as error:
         raise SystemExit(str(error)) from None
     path = ROOT / 'data' / 'watches.sqlite3'
@@ -1386,12 +1757,19 @@ def main():
     telegram = Telegram(token, path)
     wake = threading.Event()
     shutdown = threading.Event()
-    monitor = Monitor(path, telegram, feeds, interval, wake, shutdown)
-    worker = threading.Thread(target=monitor.run, name='ticket-monitor', daemon=True)
+    district_seat_maps = DistrictSeatMaps(district_browser) if 'district' not in feeds and district_browser != 'off' else None
+    monitor = Monitor(path, telegram, feeds, interval, wake, shutdown, booking_interval=booking_interval,
+                      district_seat_interval=district_seat_interval, district_seat_maps=district_seat_maps)
+    failures = SimpleQueue()
+    worker = threading.Thread(target=supervise_worker, args=('Monitoring', monitor.run, shutdown, wake, monitor.alert_ready, failures),
+                              name='ticket-monitor', daemon=True)
+    delivery = threading.Thread(target=supervise_worker, args=('Delivery', monitor.run_delivery, shutdown, wake, monitor.alert_ready, failures),
+                                name='ticket-alerts', daemon=True)
     worker.start()
+    delivery.start()
     try:
         logging.info('Movie Ticket Watch is running. Send /start to your bot.')
-        receive(telegram, path, passphrase, feeds, wake, invite_code)
+        receive(telegram, path, passphrase, feeds, wake, invite_code, shutdown=shutdown, monitor=monitor)
     except KeyboardInterrupt:
         pass
     except TelegramError as error:
@@ -1400,8 +1778,32 @@ def main():
     finally:
         shutdown.set()
         wake.set()
+        monitor.alert_ready.set()
         worker.join(timeout=15)
+        delivery.join(timeout=15)
+    if not failures.empty():
+        logging.error('Bot exited after a %s worker failure', failures.get())
+        raise SystemExit(WORKER_FAILURE_EXIT)
+
+
+def run_supervised():
+    delay = 5
+    try:
+        while True:
+            started = monotonic()
+            process = subprocess.run([sys.executable, str(Path(__file__).resolve())], check=False)
+            if process.returncode != WORKER_FAILURE_EXIT:
+                return process.returncode
+            if monotonic() - started >= 300:
+                delay = 5
+            logging.warning('A bot worker stopped. Restarting in %s seconds.', delay)
+            sleep(delay)
+            delay = min(60, 2 * delay)
+    except KeyboardInterrupt:
+        return 0
 
 
 if __name__ == '__main__':
+    if sys.argv[1:] == ['--supervise']:
+        raise SystemExit(run_supervised())
     main()

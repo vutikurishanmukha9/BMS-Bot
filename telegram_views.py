@@ -4,8 +4,8 @@ from datetime import date, datetime, timedelta
 from hashlib import sha256
 from html import escape
 
-from ticket_sources import IST, PLATFORMS, Selection, city_slug, match_key, official_link
-from watch_setup import WATCH_EDITS, WATCH_FIELDS, WATCH_PREFERENCES, WATCH_SEAT_EDITS, next_watch_field, time_in_future, watch_choices
+from ticket_sources import ANY_ROW, IST, PLATFORMS, Selection, city_slug, district_seat_link, match_key, official_link
+from watch_setup import ANY_SEAT_LABEL, WATCH_FIELDS, next_watch_field, time_in_future, watch_choices, watch_edit_choices
 
 
 @dataclass(frozen=True)
@@ -53,7 +53,7 @@ class TheatreRequest:
 
 HELP = TelegramMessage(
     '🎟 <b>Movie Ticket Watch</b>\n'
-    'Get an alert when tickets open or your row has enough seats.\n\n'
+    'Get an alert when tickets open or enough seats are available.\n\n'
     '<b>Add a watch</b>\n'
     '/watch  ·  Answer one question at a time or paste a show link\n'
     '/cancel  ·  Discard an unfinished watch\n\n'
@@ -71,8 +71,8 @@ WATCH_QUESTIONS = {
     'booking_region': ('Which booking region lists this theatre?',
                        'Enter the city or region shown on the booking site. Your watch still shows your locality.'),
     'theatre': ('Which theatre?', 'Enter the full name as it appears on the listing.'),
-    'row': ('Which seat row?', 'Enter the label, such as <code>H</code> or <code>AA</code>.'),
-    'count': ('How many seats in that row?', 'Enter a number from 1 to 10.'),
+    'row': ('Which seat row?', 'Choose any seat or enter a row label such as <code>H</code> or <code>AA</code>.'),
+    'count': ('How many seats?', 'Enter a number from 1 to 10.'),
     'language': ('Which language?', 'Type any language as it appears on the listing, or choose an option below.'),
     'format': ('Which format?', 'Choose an option or type a format.'),
     'adjacent': ('Should the seats be together?', 'Seats together uses verified positions in the seat map.'),
@@ -92,6 +92,10 @@ BOOKING_STATUS = {
 
 def seat_count(count):
     return f'{count} seat' if count == 1 else f'{count} seats'
+
+
+def row_label(selection):
+    return ANY_SEAT_LABEL if selection.any_row else f'Row {selection.row}'
 
 
 def watch_summary(selection, show_time='', *, preview_region=False):
@@ -258,6 +262,8 @@ def watch_picker(request, names, error='', details=()):
         keyboard.append([watch_button(nonce, 'Any category', 'any')])
     if request.field == 'screen':
         keyboard.append([watch_button(nonce, 'All matching screens', 'any')])
+    if request.field == 'row':
+        keyboard.append([watch_button(nonce, ANY_SEAT_LABEL, ANY_ROW)])
     keyboard.append([watch_button(nonce, 'Back', 'back'), watch_button(nonce, 'Cancel', 'cancel')])
     title, noun = {'seat_category': ('Which seat category?', 'category'), 'screen': ('Which screen?', 'screen'),
                    'row': ('Which seat row?', 'row')}[request.field]
@@ -386,7 +392,7 @@ def watch_question(answers, nonce, feeds, error=''):
     if field == 'review':
         selection = Selection(**answers)
         text = (f'<b>Review your watch</b>\n\n{watch_summary(selection, preview_region=True)}\n'
-                f'💺 Row {escape(selection.row)} · {seat_count(selection.count)} requested{watch_preferences(selection)}')
+                f'💺 {escape(row_label(selection))} · {seat_count(selection.count)} requested{watch_preferences(selection)}')
         if selection.session_id:
             text += ('\n<i>Showtime verified from the linked session.</i>' if selection.link_verified
                      else '\n<i>The linked session is awaiting source verification.</i>')
@@ -425,13 +431,13 @@ def watch_edit_prompt(answers, nonce, field, editing, error=''):
     keyboard = []
     if field in ('options', 'seat-options'):
         selection = Selection(**answers)
-        actions = WATCH_SEAT_EDITS if field == 'seat-options' else WATCH_EDITS if editing else WATCH_PREFERENCES
+        actions = watch_edit_choices(field, answers, editing)
         buttons = [watch_button(nonce, label, f'edit-{option}') for label, option in actions]
         keyboard = [buttons[index:index + 2] for index in range(0, len(buttons), 2)]
         keyboard.append([watch_button(nonce, 'Review', 'review-draft')])
         text = ('<b>Edit watch</b>' if editing else '<b>Watch preferences</b>')
         text += (f'\n\n{watch_summary(selection)}\n'
-                 f'💺 Row {escape(selection.row)} · {seat_count(selection.count)} requested{watch_preferences(selection)}')
+                 f'💺 {escape(row_label(selection))} · {seat_count(selection.count)} requested{watch_preferences(selection)}')
     else:
         question, detail = WATCH_QUESTIONS[field]
         text = f'<b>{question}</b>' + (f'\n{detail}' if detail else '')
@@ -468,14 +474,19 @@ def watch_saved(watch_number, selection, updated=False):
     action = 'updated' if updated else 'saved'
     return TelegramMessage(
         f'✅ <b>Watch #{watch_number} {action}</b>\n\n{watch_summary(selection)}\n'
-        f'💺 Row {escape(selection.row)} · {seat_count(selection.count)} requested{watch_preferences(selection)}\n\n'
+        f'💺 {escape(row_label(selection))} · {seat_count(selection.count)} requested{watch_preferences(selection)}\n\n'
         f'<i>See the latest check with /status {watch_number}</i>',
     )
 
 
-def watch_list(watches):
-    lines = [f'<b>Active watches ({len(watches)})</b>']
-    for watch_number, selection, paused in watches:
+def watch_list(watches, page=0):
+    page_size = 8
+    page_count = max(1, (len(watches) + page_size - 1) // page_size)
+    page = min(page, page_count - 1)
+    label = f' · Page {page + 1} of {page_count}' if page_count > 1 else ''
+    lines = [f'<b>Active watches ({len(watches)}){label}</b>']
+    buttons = []
+    for watch_id, watch_number, selection, paused in watches[page * page_size:(page + 1) * page_size]:
         title = selection.movie if len(selection.movie) <= 58 else selection.movie[:57] + '…'
         theatre = selection.theatre if len(selection.theatre) <= 45 else selection.theatre[:44] + '…'
         date_label = date.fromisoformat(selection.date).strftime('%d %b %Y')
@@ -483,12 +494,24 @@ def watch_list(watches):
         state = ' · Paused' if paused else ''
         lines.append(f'<b>#{watch_number} · {escape(title)}{state}</b>\n'
                      f'{PLATFORMS[selection.platform]} · {escape(theatre)}\n'
-                     f'{date_label} · {show} · Row {escape(selection.row)}')
-    lines.append('<i>Use /status followed by a watch number to see availability.</i>')
-    return TelegramMessage('\n\n'.join(lines))
+                     f'{date_label} · {show} · {escape(row_label(selection))}')
+        buttons.append({'text': f'Watch #{watch_number}', 'callback_data': f'manage:{watch_id}:status'})
+    keyboard = [buttons[index:index + 4] for index in range(0, len(buttons), 4)]
+    navigation = []
+    if page:
+        navigation.append({'text': '‹ Previous watches', 'callback_data': f'list:{page - 1}'})
+    if page + 1 < page_count:
+        navigation.append({'text': 'More watches ›', 'callback_data': f'list:{page + 1}'})
+    if navigation:
+        keyboard.append(navigation)
+    return TelegramMessage('\n\n'.join(lines), keyboard)
 
 
 def booking_button(selection, url):
+    if selection.platform == 'district':
+        seat_link = district_seat_link(url, selection.date)
+        if seat_link:
+            return [[{'text': 'Open District seat map', 'url': seat_link}]]
     if official_link(selection.platform, url):
         return [[{'text': 'Open booking', 'url': url}]]
     if selection.platform == 'bms' and url.startswith('https://seats.movie/'):
@@ -521,7 +544,7 @@ def availability_message(heading, selection, result, checked, *, show_booking=Tr
         row_status = f'Fewer than {seat_count(selection.count)} available' + (' together' if selection.adjacent else '')
     category = result.seat_category or selection.seat_category
     section = f' · {escape(category)}' if category else ''
-    lines.append(f'<b>Row {escape(selection.row)}{section}</b>  {row_status}')
+    lines.append(f'<b>{escape(row_label(selection))}{section}</b>  {row_status}')
     if result.seats:
         labels = escape(', '.join(result.seats[:20]))
         suffix = ' …' if len(result.seats) > 20 else ''
@@ -536,7 +559,7 @@ def availability_message(heading, selection, result, checked, *, show_booking=Tr
         lines.extend(('', escape(result.note)))
     if show_booking and result.shows:
         open_shows = tuple(show for show in result.shows if show.booking == 'open')
-        if result.source.startswith('seats.movie') and open_shows and result.booking != 'unknown':
+        if result.source.startswith(('seats.movie', 'District seat map')) and open_shows and result.booking != 'unknown':
             checked_maps = sum(bool(show.category_checked) for show in open_shows)
             lines.append(f'Seat maps checked · {checked_maps} of {len(open_shows)} bookable shows')
         start = show_page * SHOWS_PER_PAGE
@@ -551,10 +574,13 @@ def availability_message(heading, selection, result, checked, *, show_booking=Tr
             elif show.booking == 'unknown':
                 status = 'Booking unknown'
             elif show.row == 'unknown':
-                status = 'Open · row unverified'
+                status = 'Open · seats unverified' if selection.any_row else 'Open · row unverified'
             else:
                 status = f'{seat_count(len(show.seats))} available' + (' together' if selection.adjacent else '')
             lines.append(' · '.join(value for value in (escape(show.show), variant, status) if value))
+            if show.row == 'available' and show.seats and show.url != result.url:
+                labels = escape(', '.join(show.seats[:6]))
+                lines.append(f'  <code>{labels}{" …" if len(show.seats) > 6 else ""}</code>')
             if show.note and show.row != 'available':
                 detail = show.note if len(show.note) <= 88 else show.note[:87] + '…'
                 lines.append(f'  <i>{escape(detail)}</i>')

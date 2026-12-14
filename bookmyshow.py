@@ -193,29 +193,43 @@ def row_inventory(rows, selection):
     labels = []
     longest_group = []
     geometry_missing = False
+    incomplete = False
+    incomplete_note = 'The seat map is incomplete.' if selection.any_row else 'The seat map is incomplete for this row.'
     for row in rows:
         label = json_field(row, 'label')
-        if json_field(row, 'is_spacer') is True or not isinstance(label, str) or label.strip().upper() != selection.row:
+        if (json_field(row, 'is_spacer') is True or not isinstance(label, str)
+                or (not selection.any_row and label.strip().upper() != selection.row)):
             continue
         seats = json_field(row, 'seats')
         if not isinstance(seats, list):
-            return 'unknown', (), 'The seat map is incomplete for this row.'
+            if not selection.any_row:
+                return 'unknown', (), incomplete_note
+            incomplete = True
+            continue
         positions = []
+        row_labels = []
+        row_geometry_missing = False
         for seat in seats:
             label = json_field(seat, 'label')
             if json_field(seat, 'is_aisle') is True:
                 continue
             if json_field(seat, 'sellable') is True and json_field(seat, 'status') == 'available':
                 if not isinstance(label, str) or not re.fullmatch(r'[A-Za-z0-9-]{1,16}', label):
-                    return 'unknown', (), 'The seat map is incomplete for this row.'
-                labels.append(label.upper())
+                    if not selection.any_row:
+                        return 'unknown', (), incomplete_note
+                    incomplete = True
+                    continue
+                row_labels.append(label.upper())
                 if selection.adjacent:
                     column = json_field(seat, 'column')
                     if type(column) is int and column >= 0:
                         positions.append((column, json_field(seat, 'area_id'), label.upper()))
                     else:
-                        geometry_missing = True
+                        row_geometry_missing = True
+        labels.extend(row_labels)
         if selection.adjacent:
+            if row_geometry_missing and (not selection.any_row or len(set(row_labels)) >= selection.count):
+                geometry_missing = True
             group = []
             previous_column, previous_area = -2, None
             for column, area, label in sorted(positions, key=lambda seat: seat[0]):
@@ -230,6 +244,8 @@ def row_inventory(rows, selection):
         if len(longest_group) < selection.count <= len(seats) and geometry_missing:
             return 'unknown', (), 'The seat map does not give enough position data to check adjacent seats.'
         seats = tuple(longest_group)
+    if incomplete and len(seats) < selection.count:
+        return 'unknown', (), incomplete_note
     row_status = 'available' if len(seats) >= selection.count else 'unavailable'
     return row_status, seats, ''
 
@@ -270,23 +286,29 @@ def layout_seat_price(row, seat):
     return seat_price(published if published is not None else json_field(row, 'category_price'))
 
 
-def row_within_budget(row, selection):
+def rows_within_budget(rows, selection):
     limit = selection.max_seat_price
-    if limit is None or not isinstance(row.get('seats'), list):
-        return row_inventory((row,), selection)
-    affordable, possible = [], []
-    for seat in row['seats']:
-        price = layout_seat_price(row, seat)
-        if seat.get('is_aisle') is True or seat.get('status') != 'available':
-            affordable.append(seat)
-            possible.append(seat)
-        else:
-            excluded = {**seat, 'status': 'outside_budget'}
-            affordable.append(seat if price is not None and price <= limit else excluded)
-            possible.append(seat if price is None or price <= limit else excluded)
-    result = row_inventory(({**row, 'seats': affordable},), selection)
-    if result[0] != 'available' and row_inventory(({**row, 'seats': possible},), selection)[0] == 'available':
-        return 'unknown', (), 'The source has not verified prices for enough seats in this row.'
+    if limit is None:
+        return row_inventory(rows, selection)
+
+    def priced_rows(include_unpriced):
+        for row in rows:
+            if not isinstance(row.get('seats'), list):
+                yield row
+                continue
+            seats = []
+            for seat in row['seats']:
+                if seat.get('is_aisle') is not True and seat.get('status') == 'available':
+                    price = layout_seat_price(row, seat)
+                    if (price is None and not include_unpriced) or (price is not None and price > limit):
+                        seat = {**seat, 'status': 'outside_budget'}
+                seats.append(seat)
+            yield {**row, 'seats': seats}
+
+    result = row_inventory(priced_rows(False), selection)
+    if result[0] != 'available' and row_inventory(priced_rows(True), selection)[0] == 'available':
+        scope = '' if selection.any_row else ' in this row'
+        return 'unknown', (), f'The source has not verified prices for enough seats{scope}.'
     if result[0] == 'unavailable':
         return result[0], result[1], 'Not enough seats meet the price ceiling.'
     return result
@@ -304,12 +326,20 @@ def categorized_row_inventory(layout, selection):
     else:
         filtered = rows
 
+    if selection.any_row:
+        if not filtered:
+            return 'unknown', (), 'No matching rows could be verified on this seat map.', '', ()
+        status, seats, note = rows_within_budget(filtered, selection)
+        if category and status == 'unavailable' and any(not row.get('category') for row in rows):
+            return 'unknown', (), 'Some seats have no verified category.', '', ()
+        return status, seats, note, filtered[0]['category'] if category else '', filtered
+
     matches = [row for row in filtered if row['label'].strip().upper() == selection.row]
     if not matches:
         label = f' in {selection.seat_category}' if category else ''
         return 'unknown', (), f'Row {selection.row}{label} could not be found on this seat map.', '', ()
     checked = [(('unknown', (), 'Some seats in this row have no verified category.') if row.get('category_unverified')
-                else row_within_budget(row, selection), row.get('category', '')) for row in matches]
+                else rows_within_budget((row,), selection), row.get('category', '')) for row in matches]
     rank = {'available': 2, 'unknown': 1, 'unavailable': 0}
     (status, seats, note), name = max(checked, key=lambda result: (rank[result[0][0]], len(result[0][1])))
     if category and status == 'unavailable' and any(
@@ -519,7 +549,7 @@ def bookmyshow_link_details(selection, now):
     return details
 
 
-def check_bookmyshow(selection, now, layout_offset, *, previous=(), poll_seconds=60, cache=None):
+def check_bookmyshow(selection, now, layout_offset, *, previous=(), poll_seconds=60, cache=None, include_seats=True):
     cinema = cinema_link(selection.url, selection.listing_city)
     if cinema is None:
         return Availability('unknown', url=selection.url, note='Add the seats.movie cinema page for BookMyShow checks, or configure a feed.'), 0
@@ -559,7 +589,7 @@ def check_bookmyshow(selection, now, layout_offset, *, previous=(), poll_seconds
         checked[show.key] = base
 
     retry_after = 0
-    if open_shows:
+    if include_seats and open_shows:
         start = layout_offset % len(open_shows)
         rotated = open_shows[start:] + open_shows[:start]
         for show in rotated[:MAPS_PER_CHECK]:

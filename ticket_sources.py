@@ -16,9 +16,11 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 IST = timezone(timedelta(hours=5, minutes=30), 'IST')
+ANY_ROW = '*'
 PLATFORMS = {'bms': 'BookMyShow', 'district': 'District'}
 HOSTS = {'bms': {'in.bookmyshow.com'}, 'district': {'www.district.in', 'district.in'}}
 DISTRICT_SITE = 'https://www.district.in'
+DISTRICT_LISTING_NOTE = 'Open the District seat map to check this row.'
 DISTRICT_MOVIE = re.compile(r'/movies/[a-z0-9-]+-movie-tickets-in-([a-z0-9-]+)-MV([0-9]+)/?', re.I | re.ASCII)
 DISTRICT_VARIANT = re.compile(r'[a-zA-Z0-9]{1,40}')
 COMMON_REGION_ALIASES = {'hyd': 'hyderabad', 'bangalore': 'bengaluru', 'bombay': 'mumbai', 'madras': 'chennai'}
@@ -68,7 +70,11 @@ class Selection:
 
     def __post_init__(self):
         object.__setattr__(self, 'movie_ids', tuple(self.movie_ids))
-        object.__setattr__(self, 'nearby_rows', tuple(self.nearby_rows))
+        object.__setattr__(self, 'nearby_rows', () if self.any_row else tuple(self.nearby_rows))
+
+    @property
+    def any_row(self):
+        return self.row == ANY_ROW
 
     @property
     def listing_city(self):
@@ -305,6 +311,17 @@ def district_seat_session(url):
     return parse_qs(parts.query).get('encsessionid', [''])[0]
 
 
+def district_seat_link(url, date):
+    if not district_seat_session(url):
+        return ''
+    parts = urlsplit(url)
+    params = parse_qs(parts.query, keep_blank_values=True)
+    if params.get('fromdate', [''])[0]:
+        return url
+    params['fromdate'] = [date]
+    return urlunsplit(parts._replace(query=urlencode(params, doseq=True)))
+
+
 class DistrictPages:
     def __init__(self):
         self.entries = OrderedDict()
@@ -478,11 +495,11 @@ def district_session_shows(selection, page, now, url):
                 if selection.session_id and session_id != selection.session_id:
                     continue
                 key = session_id or f'{clock}:{match_key(language)}:{match_key(show_format)}:{session.get("sid", "")}'
-                link = page.seat_links.get(session_id, url)
-                if booking == 'open' and link == url and isinstance(session.get('fid'), str):
+                link = district_seat_link(page.seat_links.get(session_id), selection.date)
+                if booking == 'open' and not link and isinstance(session.get('fid'), str):
                     link = district_session_url(selection, session, url)
                 yield ShowAvailability(key, clock, booking, 'unavailable' if booking == 'sold_out' else 'unknown',
-                                       url=link, language=language, format=show_format, cinema_id=cinema_id, theatre=name,
+                                       url=link or url, language=language, format=show_format, cinema_id=cinema_id, theatre=name,
                                        screen=screen)
 
 
@@ -493,7 +510,7 @@ def district_session_url(selection, session, fallback):
             or not re.fullmatch(r'[a-zA-Z0-9-]{1,120}', session_id)
             or type(session.get('sType')) is not int or session['sType'] != 0):
         return fallback
-    query = urlencode({'encsessionid': session_id, 'freeseating': 'false', 'fromsessions': 'true',
+    query = urlencode({'encsessionid': session_id, 'fromdate': selection.date, 'freeseating': 'false', 'fromsessions': 'true',
                        'type': 'MOVIES', 'contentid': match[2]})
     return f'{DISTRICT_SITE}/movies/seat-layout/{variant}?{query}'
 
@@ -530,6 +547,7 @@ def district_schema_shows(selection, page, movie, now, url, language_hint):
         show_format = show_format if isinstance(show_format, str) else ''
         key = session or f'{clock}:{match_key(language)}:{match_key(show_format)}:'
         booking = 'open' if json_field(offer, 'availability') in OPEN_OFFERS else 'unknown'
+        link = district_seat_link(link, selection.date) if session else link
         yield ShowAvailability(key, clock, booking, url=link if official_link('district', link) else url,
                                language=language, format=show_format, cinema_id=cinema_id, theatre=theatre)
 
@@ -558,7 +576,7 @@ def district_result(selection, shows, *, verified, complete):
     first = next((show for show in shows if show.booking == 'open'), None)
     if first is not None:
         return Availability('open', show=first.show, url=first.url, language=first.language, format=first.format,
-                            note='District confirms tickets for this show. Exact row inventory needs a seat data feed.',
+                            note=DISTRICT_LISTING_NOTE,
                             shows=shows, screen=first.screen, **identity)
     if complete and shows and all(show.booking == 'sold_out' for show in shows):
         return Availability('sold_out', 'unavailable', show=shows[0].show, url=shows[0].url, shows=shows, **identity)
@@ -650,7 +668,7 @@ def district_showtimes(selection, now, *, cache=None):
     return district_showtime_options(selection, now, cache=cache).times
 
 
-def check_district(selection, now, *, cache=None):
+def check_district(selection, now, *, cache=None, on_opening=None):
     if not district_movie_link(selection.url, selection.listing_city):
         return Availability('unknown', note='Add the District movie page for the chosen city to check its public listing.')
     pages = district_checked_pages(selection, now, cache if cache is not None else DistrictPages())
@@ -664,6 +682,9 @@ def check_district(selection, now, *, cache=None):
             verified = True
             for show in page:
                 shows[show.key] = show
+            if on_opening is not None and any(show.booking == 'open' for show in page):
+                on_opening(district_result(selection, shows.values(), verified=True, complete=False))
+                on_opening = None
             if selection.session_id and shows:
                 break
     except SourceError:
@@ -873,8 +894,10 @@ def feed_result(selection, data, now):
         raise ValueError
     categories = feed_categories(data)
     category_matches = (match_key(category) == match_key(selection.seat_category) if selection.seat_category
-                        else bool(category) or len({match_key(name) for name in categories}) < 2)
-    if booking == 'open' and category_matches:
+                        else selection.any_row or bool(category) or len({match_key(name) for name in categories}) < 2)
+    if booking == 'open' and selection.any_row and data.get('row') != ANY_ROW:
+        row, available, note = 'unknown', (), 'The feed did not verify seats across all rows.'
+    elif booking == 'open' and category_matches:
         row, available, note = feed_budget_row(selection, data)
     else:
         available = ()

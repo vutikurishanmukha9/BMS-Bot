@@ -1,22 +1,27 @@
 import json
+import re
 import tempfile
 import threading
 import unittest
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
+from html import unescape
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 from bookmyshow import (PublicSnapshots, bookmyshow_showtime_options, bookmyshow_showtimes, categorized_row_inventory, check_bookmyshow, nearby_seats,
                         row_inventory)
 from bot import (
     Monitor, Telegram, TelegramError, clear_chat_messages, database, handle_command, handle_manage_callback,
-    handle_update, handle_watch_callback, initialize, parse_watch, remember_chat_message, save_result,
+    handle_update, handle_watch_callback, initialize, main, parse_watch, receive, remember_chat_message, run_supervised,
+    save_result, watch_status,
 )
+from district_seats import DistrictSeatMaps, is_selected_show, parse_layout
 from listing_lookup import Listing, district_theatre_listings, listing_directory
 from telegram_views import ListingRequest, availability_message, watch_question
 from ticket_sources import (
-    IST, Availability, DistrictPages, SeatGroup, Selection, ShowAvailability, ShowtimeOptions, ShowtimeSlot, SourceError, check_district, check_feed, city_slug,
+    ANY_ROW, IST, Availability, DistrictPages, SeatGroup, Selection, ShowAvailability, ShowtimeOptions, ShowtimeSlot, SourceError, check_district, check_feed, city_slug,
     district_availability, district_showtimes, match_key,
 )
 
@@ -68,6 +73,46 @@ def seats_page(key, data, city='hyderabad', date_code='20261217'):
 
 
 class SourceTests(unittest.TestCase):
+    def test_any_row_combines_seats_and_keeps_adjacent_groups_within_one_row(self):
+        layout = parse_layout([
+            ('available seat, class EXECUTIVE, row F, column 11, price 212', '10'),
+            ('available seat, class EXECUTIVE, row G, column 11, price 200', '10'),
+            ('available seat, class BALCONY, row H, column 12', '11'),
+        ])
+        selection = replace(SELECTION, row=ANY_ROW)
+        self.assertEqual(categorized_row_inventory(layout, selection)[:2], ('available', ('F10', 'G10', 'H11')))
+        self.assertEqual(categorized_row_inventory(layout, replace(selection, adjacent=True))[0], 'unavailable')
+        self.assertEqual(categorized_row_inventory(layout, replace(selection, seat_category='EXECUTIVE'))[:2],
+                         ('available', ('F10', 'G10')))
+        self.assertEqual(categorized_row_inventory(layout, replace(selection, max_seat_price=200))[0], 'unknown')
+        layout['rows'].append({'label': 'J', 'seats': None})
+        self.assertEqual(categorized_row_inventory(layout, selection)[0], 'available')
+        self.assertEqual(categorized_row_inventory(layout, replace(selection, count=4))[0], 'unknown')
+
+    def test_feed_confirms_any_row_scope_before_using_its_seat_inventory(self):
+        selection = replace(SELECTION, row=ANY_ROW)
+        response = {'booking': 'open', 'show_time': selection.time, 'available_seats': ['F10', 'G10']}
+        with patch('ticket_sources.read_url', side_effect=lambda *_: json.dumps(response).encode()) as read:
+            limited = check_feed(selection, 'https://example.com/check', '', NOW)
+            self.assertEqual((limited.booking, limited.row), ('open', 'unknown'))
+            self.assertEqual(parse_qs(urlsplit(read.call_args.args[0]).query)['row'], [ANY_ROW])
+            response['row'] = ANY_ROW
+            verified = check_feed(selection, 'https://example.com/check', '', NOW)
+            self.assertEqual((verified.row, verified.seats), ('available', ('F10', 'G10')))
+
+    def test_district_seat_labels_use_printed_numbers_and_keep_grid_positions(self):
+        layout = parse_layout([
+            ('unavailable seat, class EXECUTIVE, row G, column 9', ''),
+            ('available  seat, class EXECUTIVE, row G, column 11, price 212  ', '10'),
+            ('available  seat, class EXECUTIVE, row G, column 13, price 212  ', 'G12'),
+        ])
+        selection = replace(SELECTION, row='G', count=2, max_seat_price=212)
+        self.assertEqual(categorized_row_inventory(layout, selection)[:2], ('available', ('G10', 'G12')))
+        self.assertEqual(categorized_row_inventory(layout, replace(selection, adjacent=True))[0], 'unavailable')
+        self.assertIsNone(parse_layout([('available seat, class EXECUTIVE, row G, column 11', '')]))
+        self.assertTrue(is_selected_show('selected 11:15 AM 3D English', '11:15'))
+        self.assertFalse(is_selected_show('selected 11:15 PM 3D English', '11:15'))
+
     def test_district_theatre_directory_keeps_city_scoped_cinemas_and_movie_names(self):
         cinema = {'entity_type': 'cinema', 'ItemDetails': {'CinemaData': {'cinema_id': 42, 'cinema_name': 'Example Cinema'}},
                   'children': [{'ItemDetails': {'MovieData': {'name': 'Example'}}}]}
@@ -430,9 +475,17 @@ class SourceTests(unittest.TestCase):
         pages = {dated: district_page(active='Eng1', sessions=[english]),
                  dated + '&frmtid=Hin2': district_page(active='Hin2', sessions=[hindi])}
         cache = DistrictPages()
-        with patch('ticket_sources.read_url', side_effect=lambda url, accept: pages[url]) as read:
+        opening = Mock()
+
+        def public_page(url, accept):
+            if url != dated:
+                opening.assert_called_once()
+                self.assertEqual(opening.call_args.args[0].language, 'English')
+            return pages[url]
+
+        with patch('ticket_sources.read_url', side_effect=public_page) as read:
             any_show = replace(SELECTION, time='*')
-            open_english = check_district(any_show, NOW, cache=cache)
+            open_english = check_district(any_show, NOW, cache=cache, on_opening=opening)
             self.assertEqual((open_english.booking, open_english.language), ('open', 'English'))
             self.assertEqual([show.language for show in open_english.shows], ['English', 'Hindi'])
             self.assertEqual([call.args[0] for call in read.call_args_list], [dated, dated + '&frmtid=Hin2'])
@@ -442,6 +495,7 @@ class SourceTests(unittest.TestCase):
             self.assertEqual((open_hindi.booking, open_hindi.show, open_hindi.language, open_hindi.row),
                              ('open', '19:30', 'Hindi', 'unknown'))
             self.assertIn('/movies/seat-layout/Hin2?encsessionid=42-54-hin-42&', open_hindi.url)
+            self.assertIn(f'&fromdate={DATE}&', open_hindi.url)
             self.assertIn('contentid=1234', open_hindi.url)
             self.assertEqual(district_showtimes(any_show, NOW, cache=cache), ('18:00', '19:30'))
             self.assertEqual(district_showtimes(replace(any_show, theatre='Different Cinema'), NOW, cache=cache), ())
@@ -500,6 +554,156 @@ class SourceTests(unittest.TestCase):
 
 
 class NotificationTests(unittest.TestCase):
+    def test_delivery_failure_isolated_and_transient_retry_survives_restart(self):
+        for error_code in (403, 'connection'):
+            with self.subTest(error=error_code), tempfile.TemporaryDirectory() as folder, \
+                    patch('bot.datetime', wraps=datetime) as clock:
+                path = Path(folder) / 'test.db'
+                initialize(path)
+                with database(path) as db:
+                    db.executemany('INSERT INTO watches (chat, watch_number, selection) VALUES (?, 1, ?)',
+                                   ((chat, json.dumps(asdict(SELECTION))) for chat in (42, 43)))
+                for watch in (1, 2):
+                    save_result(path, watch, SELECTION, Availability('open', show='19:30'), NOW)
+                telegram = Mock()
+                telegram.send.side_effect = [TelegramError(error_code), None]
+                clock.now.return_value = NOW
+                monitor = Monitor(path, telegram, {}, 60, threading.Event(), threading.Event())
+                with self.assertLogs(level='WARNING'):
+                    monitor.deliver()
+                self.assertEqual([call.args[0] for call in telegram.send.call_args_list], [42, 43])
+                with database(path) as db:
+                    pending = db.execute('SELECT attempts, retry_at FROM alerts').fetchall()
+                if error_code == 403:
+                    self.assertEqual(pending, [])
+                    continue
+                self.assertEqual([tuple(row) for row in pending], [(1, NOW.timestamp() + 10)])
+                initialize(path)
+                monitor = Monitor(path, telegram, {}, 60, threading.Event(), threading.Event())
+                telegram.send.reset_mock(side_effect=True)
+                monitor.deliver()
+                telegram.send.assert_not_called()
+                clock.now.return_value = NOW + timedelta(seconds=10)
+                monitor.deliver()
+                telegram.send.assert_called_once()
+                self.assertEqual(telegram.send.call_args.args[0], 42)
+
+    def test_first_seats_in_other_sessions_are_grouped_and_deduplicated(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'test.db'
+            initialize(path)
+            selection = replace(SELECTION, time='*', alert_mode='seats')
+            with database(path) as db:
+                db.execute('INSERT INTO watches (chat, watch_number, selection) VALUES (42, 1, ?)',
+                           (json.dumps(asdict(selection)),))
+            early = ShowAvailability('early', '11:00', 'open', 'available', ('J1', 'J2'), checked_at=NOW.isoformat())
+            late = ShowAvailability('late', '19:30', 'open', 'unavailable', checked_at=NOW.isoformat())
+            night = replace(late, key='night', show='22:30')
+            result = Availability('open', 'available', early.show, early.seats, shows=(early, late, night))
+            save_result(path, 1, selection, result, NOW)
+            now = NOW + timedelta(minutes=1)
+            shows = (early, replace(late, row='available', seats=('J3', 'J4'), checked_at=now.isoformat()),
+                     replace(night, row='available', seats=('J5', 'J6'), checked_at=now.isoformat()))
+            update = replace(result, shows=shows)
+            save_result(path, 1, selection, update, now)
+            initialize(path)
+            save_result(path, 1, selection, update, now + timedelta(minutes=1))
+            with database(path) as db:
+                alerts = db.execute('SELECT message, details FROM alerts ORDER BY id').fetchall()
+            self.assertEqual(len(alerts), 2)
+            self.assertIn('19:30 IST', alerts[1]['message'])
+            self.assertIn('22:30 IST', alerts[1]['message'])
+            self.assertEqual([show['key'] for show in json.loads(alerts[1]['details'])['shows']], ['late', 'night'])
+
+    def test_delivery_removes_started_sessions_from_any_showtime_alerts(self):
+        with tempfile.TemporaryDirectory() as folder, patch('bot.datetime', wraps=datetime) as clock:
+            path = Path(folder) / 'test.db'
+            initialize(path)
+            selection = replace(SELECTION, date=NOW.date().isoformat(), time='*', alert_mode='booking')
+            with database(path) as db:
+                db.executemany('INSERT INTO watches (chat, watch_number, selection) VALUES (?, 1, ?)',
+                               ((chat, json.dumps(asdict(selection))) for chat in (42, 43)))
+            early = ShowAvailability('early', '11:00', 'open')
+            late = ShowAvailability('late', '19:30', 'open')
+            save_result(path, 1, selection, Availability('open', shows=(early,)), NOW)
+            save_result(path, 2, selection, Availability('open', shows=(early, late)), NOW)
+            clock.now.return_value = NOW.replace(hour=12)
+            telegram = Mock()
+            Monitor(path, telegram, {}, 60, threading.Event(), threading.Event()).deliver()
+            telegram.send.assert_called_once()
+            chat, message = telegram.send.call_args.args
+            self.assertEqual(chat, 43)
+            self.assertIn('19:30 IST', message.text)
+            self.assertNotIn('11:00 IST', message.text)
+            with database(path) as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM alerts').fetchone()[0], 0)
+
+    def test_delayed_seat_alert_waits_for_a_fresh_check_and_uses_current_seats(self):
+        with tempfile.TemporaryDirectory() as folder, patch('bot.datetime', wraps=datetime) as clock:
+            path = Path(folder) / 'test.db'
+            initialize(path)
+            selection = replace(SELECTION, alert_mode='seats')
+            with database(path) as db:
+                db.execute('INSERT INTO watches (chat, watch_number, selection) VALUES (42, 1, ?)',
+                           (json.dumps(asdict(selection)),))
+            first = ShowAvailability('show', '19:30', 'open', 'available', ('J1', 'J2'), checked_at=NOW.isoformat())
+            save_result(path, 1, selection, Availability('open', 'available', first.show, first.seats, shows=(first,)), NOW)
+            now = NOW + timedelta(minutes=3)
+            clock.now.return_value = now
+            telegram = Mock()
+            wake = threading.Event()
+            monitor = Monitor(path, telegram, {}, 60, wake, threading.Event())
+            monitor.deliver()
+            telegram.send.assert_not_called()
+            self.assertTrue(wake.is_set())
+            with database(path) as db:
+                self.assertEqual(db.execute('SELECT refresh_needed FROM alerts').fetchone()[0], 1)
+            fresh = replace(first, seats=('J5', 'J6'), checked_at=now.isoformat())
+            save_result(path, 1, selection, Availability('open', 'available', fresh.show, fresh.seats, shows=(fresh,)), now)
+            clock.now.return_value = now + timedelta(seconds=10)
+            monitor.deliver()
+            telegram.send.assert_called_once()
+            self.assertIn('J5, J6', telegram.send.call_args.args[1].text)
+            self.assertNotIn('J1, J2', telegram.send.call_args.args[1].text)
+
+    def test_delayed_seat_alert_is_discarded_after_a_confirmed_shortage(self):
+        with tempfile.TemporaryDirectory() as folder, patch('bot.datetime', wraps=datetime) as clock:
+            path = Path(folder) / 'test.db'
+            initialize(path)
+            selection = replace(SELECTION, alert_mode='seats')
+            with database(path) as db:
+                db.execute('INSERT INTO watches (chat, watch_number, selection) VALUES (42, 1, ?)',
+                           (json.dumps(asdict(selection)),))
+            save_result(path, 1, selection, Availability('open', 'available', '19:30', ('J1', 'J2')), NOW)
+            now = NOW + timedelta(minutes=3)
+            save_result(path, 1, selection, Availability('open', 'unavailable', '19:30', ('J1',)), now)
+            clock.now.return_value = now
+            telegram = Mock()
+            Monitor(path, telegram, {}, 60, threading.Event(), threading.Event()).deliver()
+            telegram.send.assert_not_called()
+            with database(path) as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM alerts').fetchone()[0], 0)
+
+    def test_booking_only_checks_never_read_public_seat_maps(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'test.db'
+            initialize(path)
+            district = replace(SELECTION, date='2099-01-01', alert_mode='booking')
+            bms = replace(district, platform='bms', url='https://seats.movie/hyderabad/cinemas/example-cinema-exam')
+            with database(path) as db:
+                for number, selection in enumerate((district, bms), 1):
+                    db.execute('INSERT INTO watches (chat, watch_number, selection) VALUES (42, ?, ?)',
+                               (number, json.dumps(asdict(selection))))
+            maps = Mock()
+            monitor = Monitor(path, Mock(), {}, 60, threading.Event(), threading.Event(), district_seat_maps=maps)
+            result = Availability('open', show='19:30', shows=(ShowAvailability('show', '19:30', 'open'),))
+            with patch('bot.check_district', return_value=result), \
+                    patch('bot.check_bookmyshow', return_value=(result, 0)) as cinema:
+                self.assertFalse(monitor.check(1, district, defer_seats=True))
+                self.assertFalse(monitor.check(2, bms, defer_seats=True))
+            maps.check.assert_not_called()
+            self.assertFalse(cinema.call_args.kwargs['include_seats'])
+
     def test_alert_modes_deliver_only_the_requested_kind(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'test.db'
@@ -570,11 +774,175 @@ class NotificationTests(unittest.TestCase):
         grouped = list(monitor.due_groups(watches, NOW))
         self.assertEqual([[item[1][0] for item in group] for group in grouped], [[3, 2], [1]])
         self.assertEqual(monitor.poll_delay(bms, NOW, Availability('unknown')), 60)
-        self.assertEqual(monitor.poll_delay(future, NOW, Availability('unknown')), 900)
+        self.assertEqual(monitor.poll_delay(future, NOW, Availability('unknown')), 60)
+        self.assertEqual(monitor.poll_delay(future, NOW, Availability('open')), 900)
+        self.assertEqual(monitor.poll_delay(replace(future, alert_mode='seats'), NOW, Availability('waiting')), 900)
         opens_soon = Availability('waiting', booking_opens_at=(NOW + timedelta(minutes=30)).isoformat())
         self.assertEqual(monitor.poll_delay(future, NOW, opens_soon), 60)
+        watches[1]['latest'] = watches[2]['latest'] = json.dumps(asdict(Availability('open')))
+        self.assertEqual([[item[1][0] for item in group] for group in monitor.due_groups(watches, NOW)], [[1], [3, 2]])
         monitor.cooldown['bms'] = float('inf')
         self.assertEqual([[item[1][0] for item in group] for group in monitor.due_groups(watches, NOW)], [[1]])
+
+    def test_waiting_feed_watch_notifies_once_on_the_next_fast_check(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'test.db'
+            initialize(path)
+            selection = replace(SELECTION, date='2099-01-01')
+            with database(path) as db:
+                db.execute('INSERT INTO watches (chat, watch_number, selection) VALUES (42, 1, ?)',
+                           (json.dumps(asdict(selection)),))
+            telegram = Mock()
+            monitor = Monitor(path, telegram, {'district': ('https://example.com/check', '')}, 60,
+                              threading.Event(), threading.Event())
+            opened = Availability('open', show='19:30', url=DISTRICT_URL)
+            with patch('bot.check_feed', side_effect=[Availability('waiting'), opened, opened]) as feed, \
+                    patch('bot.monotonic', return_value=100) as tick:
+                monitor.check(1, selection)
+                self.assertFalse(monitor.alert_ready.is_set())
+                tick.return_value = 114
+                monitor.check(1, selection)
+                feed.assert_called_once()
+                tick.return_value = 115
+                monitor.check(1, selection)
+                self.assertTrue(monitor.alert_ready.is_set())
+                monitor.deliver()
+                tick.return_value = 1015
+                monitor.check(1, selection)
+                monitor.deliver()
+            telegram.send.assert_called_once()
+            self.assertIn('Tickets available to book', telegram.send.call_args.args[1].text)
+
+    def test_district_feed_shows_and_alerts_when_one_row_g_seat_opens(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'test.db'
+            initialize(path)
+            selection = replace(SELECTION, date='2099-01-01', row='G', count=1, screen='SCREEN 2')
+            with database(path) as db:
+                db.execute('INSERT INTO watches (chat, watch_number, selection, booking_alert) VALUES (42, 1, ?, 1)',
+                           (json.dumps(asdict(selection)),))
+            telegram = Mock()
+            monitor = Monitor(path, telegram, {'district': ('https://example.com/check', '')}, 60,
+                              threading.Event(), threading.Event())
+            response = {'booking': 'open', 'show_time': selection.time, 'screen': selection.screen, 'available_seats': []}
+
+            def read_feed(url, accept, token):
+                params = parse_qs(urlsplit(url).query)
+                self.assertEqual(params['row'], ['G'])
+                self.assertEqual(params['count'], ['1'])
+                self.assertEqual(params['screen'], ['SCREEN 2'])
+                return json.dumps(response).encode()
+
+            with patch('ticket_sources.read_url', side_effect=read_feed) as feed, \
+                    patch('bot.monotonic', return_value=100) as tick:
+                monitor.check(1, selection)
+                self.assertFalse(monitor.alert_ready.is_set())
+                response['available_seats'] = ['G11']
+                tick.return_value = 114
+                monitor.check(1, selection)
+                feed.assert_called_once()
+                tick.return_value = 115
+                monitor.check(1, selection)
+                self.assertTrue(monitor.alert_ready.is_set())
+                monitor.deliver()
+                tick.return_value = 130
+                monitor.check(1, selection)
+                monitor.deliver()
+
+            telegram.send.assert_called_once()
+            alert = telegram.send.call_args.args[1].text
+            self.assertIn('Seats available in your row', alert)
+            self.assertIn('<code>G11</code>', alert)
+            with database(path) as db:
+                status = watch_status(db.execute('SELECT * FROM watches WHERE id = 1').fetchone(), NOW)
+            self.assertIn('<b>Row G</b>  1 seat available', status.text)
+            self.assertIn('<code>G11</code>', status.text)
+
+    def test_public_district_watch_alerts_for_a_seat_that_reopens(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'test.db'
+            initialize(path)
+            selection = replace(SELECTION, date='2099-01-01', row='G', count=1)
+            url = 'https://www.district.in/movies/seat-layout/Eng1?encsessionid=42-54-eng-42&fromdate=2099-01-01'
+            session = ShowAvailability('42-54-eng-42', selection.time, 'open', url=url, language='English')
+            listing = Availability('open', show=session.show, url=url, shows=(session,))
+            with database(path) as db:
+                db.execute('INSERT INTO watches (chat, watch_number, selection, booking_alert) VALUES (42, 1, ?, 1)',
+                           (json.dumps(asdict(selection)),))
+
+            unavailable = parse_layout([('unavailable seat, class EXECUTIVE, row G, column 11', '')])
+            available = parse_layout([('available seat, class EXECUTIVE, row G, column 11, price 212', '10')])
+            reader, telegram = DistrictSeatMaps(), Mock()
+            monitor = Monitor(path, telegram, {}, 60, threading.Event(), threading.Event(), district_seat_maps=reader)
+            check_time = datetime.now(IST)
+            snapshots = [(unavailable, check_time), (available, check_time + timedelta(seconds=1))]
+            with patch('bot.check_district', return_value=listing), \
+                    patch.object(reader, 'read_page', side_effect=snapshots) as browser, \
+                    patch('bot.monotonic', return_value=100) as tick, \
+                    patch('district_seats.monotonic', side_effect=lambda: tick.return_value):
+                monitor.check(1, selection)
+                self.assertFalse(monitor.alert_ready.is_set())
+                tick.return_value = 159
+                monitor.check(1, selection)
+                browser.assert_called_once()
+                tick.return_value = 160
+                monitor.check(1, selection)
+                monitor.deliver()
+
+            telegram.send.assert_called_once()
+            self.assertIn('<code>G10</code>', telegram.send.call_args.args[1].text)
+            with database(path) as db:
+                status = watch_status(db.execute('SELECT * FROM watches WHERE id = 1').fetchone(), NOW)
+            self.assertIn('Seat maps checked · 1 of 1', status.text)
+            self.assertIn('<code>G10</code>', status.text)
+
+    def test_bookmyshow_delivers_to_both_chats_while_seat_maps_are_pending(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'test.db'
+            initialize(path)
+            selection = replace(SELECTION, platform='bms', date='2099-01-01',
+                                url='https://seats.movie/hyderabad/cinemas/example-cinema-exam')
+            with database(path) as db:
+                for chat in (42, 43):
+                    db.execute('INSERT INTO watches (chat, watch_number, selection) VALUES (?, 1, ?)',
+                               (chat, json.dumps(asdict(selection))))
+            for watch_id in (1, 2):
+                save_result(path, watch_id, selection, Availability('unconfirmed'), NOW)
+
+            show = {'session_id': '1', 'show_datetime': f'{selection.date}T{selection.time}:00+05:30',
+                    'availability': 'available'}
+            listing = {'events': [{'title': selection.movie, 'variants': [{'event_code': 'ET1', 'shows': [show]}]}]}
+            telegram, wake, shutdown = Mock(), Mock(), threading.Event()
+            wake.wait.side_effect = lambda _: shutdown.set()
+            sent_openings = set()
+            both_notified = threading.Event()
+
+            def send(chat, message):
+                if 'Tickets available to book' in message.text:
+                    sent_openings.add(chat)
+                    if sent_openings == {42, 43}:
+                        both_notified.set()
+
+            def read_seats(selection, show, base, city, venue, date_code, now, cache):
+                self.assertTrue(both_notified.wait(3))
+                return replace(base, row='available', seats=('J1', 'J2'), checked_at=now.isoformat())
+
+            telegram.send.side_effect = send
+            monitor = Monitor(path, telegram, {}, 60, wake, shutdown)
+            worker = threading.Thread(target=monitor.run_delivery, daemon=True)
+            worker.start()
+            try:
+                with patch('bookmyshow.cinema_listing', return_value=('20990101', listing)), \
+                        patch('bookmyshow.available_row', side_effect=read_seats) as layouts:
+                    monitor.run()
+                self.assertEqual(layouts.call_count, 2)
+                with database(path) as db:
+                    self.assertEqual([json.loads(watch['latest'])['row'] for watch in db.execute('SELECT latest FROM watches')],
+                                     ['available', 'available'])
+            finally:
+                shutdown.set()
+                monitor.alert_ready.set()
+                worker.join(3)
 
     def test_linked_watch_learns_its_end_time_from_a_verified_session(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -659,7 +1027,9 @@ class NotificationTests(unittest.TestCase):
             record(12, available)
 
             telegram = Mock()
-            Monitor(path, telegram, {}, 60, threading.Event(), threading.Event()).deliver()
+            with patch('bot.datetime', wraps=datetime) as clock:
+                clock.now.return_value = NOW + timedelta(minutes=12)
+                Monitor(path, telegram, {}, 60, threading.Event(), threading.Event()).deliver()
             sent = [call.args[1].text for call in telegram.send.call_args_list]
             self.assertEqual(len(sent), 3)
             for message in sent:
@@ -690,6 +1060,14 @@ class NotificationTests(unittest.TestCase):
         client.send(42, 'Existing pending alert with a literal <')
         self.assertNotIn('parse_mode', client.call.call_args.args[1])
 
+    def test_existing_district_watch_opens_the_seat_map_for_its_selected_date(self):
+        old_url = 'https://www.district.in/movies/seat-layout/Eng1?encsessionid=42-54-eng-42&contentid=1234'
+        result = Availability('open', show='19:30', url=old_url)
+        message = availability_message('<b>Watch #1</b>', SELECTION, result, NOW)
+        self.assertEqual(message.keyboard, [[{'text': 'Open District seat map', 'url': f'{old_url}&fromdate={DATE}'}]])
+        dated = replace(result, url=f'{old_url}&fromdate={DATE}')
+        self.assertEqual(availability_message('<b>Watch #1</b>', SELECTION, dated, NOW).keyboard, message.keyboard)
+
     def test_notifications_are_persisted_retried_and_deduplicated(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'test.db'
@@ -717,7 +1095,12 @@ class NotificationTests(unittest.TestCase):
             with database(path) as db:
                 self.assertEqual(db.execute('SELECT count(*) FROM alerts').fetchone()[0], 2)
             telegram.send.reset_mock(side_effect=True)
-            Monitor(path, telegram, feeds, 60, wake, shutdown).deliver()
+            restarted = Monitor(path, telegram, feeds, 60, wake, shutdown)
+            restarted.deliver()
+            telegram.send.assert_not_called()
+            with patch('bot.datetime', wraps=datetime) as clock:
+                clock.now.return_value = now + timedelta(seconds=30)
+                restarted.deliver()
             sent = [call.args[1] for call in telegram.send.call_args_list]
             self.assertEqual(len(sent), 2)
             self.assertIn('Tickets available to book', sent[0].text)
@@ -725,6 +1108,87 @@ class NotificationTests(unittest.TestCase):
             monitor.deliver()
             self.assertEqual(telegram.send.call_count, 2)
             self.assertIn('removed', handle_command(path, 42, '/stop 1', passphrase, feeds, wake).text)
+
+
+class RuntimeTests(unittest.TestCase):
+    def test_supervisor_restarts_a_failed_child_and_returns_its_final_exit_status(self):
+        with tempfile.TemporaryDirectory() as folder, patch('bot.sleep') as wait, self.assertLogs(level='WARNING'):
+            script = Path(folder) / 'fake_bot.py'
+            script.write_text(
+                'from pathlib import Path\n'
+                'marker = Path(__file__).with_suffix(".marker")\n'
+                'if not marker.exists():\n'
+                '    marker.touch()\n'
+                '    raise SystemExit(75)\n'
+                'raise SystemExit(7)\n', encoding='utf-8',
+            )
+            with patch('bot.__file__', str(script)):
+                self.assertEqual(run_supervised(), 7)
+            wait.assert_called_once_with(5)
+
+    def test_slow_chat_does_not_block_new_updates_in_another_chat(self):
+        telegram = Mock()
+        shutdown = threading.Event()
+        slow_started = threading.Event()
+        release_slow = threading.Event()
+        other_done = threading.Event()
+        same_done = threading.Event()
+        acknowledged = []
+        errors = []
+        updates = [{'update_id': index, 'message': {'chat': {'id': chat}}}
+                   for index, chat in ((1, 42), (2, 42), (3, 43))]
+
+        def poll(method, payload, timeout):
+            offset = payload['offset']
+            acknowledged.append(offset)
+            if offset == 4:
+                shutdown.set()
+            batch = updates if slow_started.is_set() else updates[:2]
+            return [update for update in batch if update['update_id'] >= offset]
+
+        def process(telegram, path, update, *args, **kwargs):
+            if update['update_id'] == 1:
+                slow_started.set()
+                release_slow.wait(5)
+            elif update['update_id'] == 2:
+                same_done.set()
+            else:
+                other_done.set()
+
+        def run():
+            try:
+                receive(telegram, None, '', {}, threading.Event(), shutdown=shutdown)
+            except Exception as error:
+                errors.append(error)
+
+        telegram.call.side_effect = poll
+        with patch('bot.handle_update', side_effect=process):
+            worker = threading.Thread(target=run)
+            worker.start()
+            try:
+                self.assertTrue(other_done.wait(3))
+                self.assertFalse(same_done.is_set())
+                self.assertEqual(set(acknowledged), {0})
+                release_slow.set()
+                self.assertTrue(same_done.wait(3))
+                self.assertTrue(shutdown.wait(3))
+            finally:
+                shutdown.set()
+                release_slow.set()
+                worker.join(5)
+        self.assertEqual(errors, [])
+        self.assertIn(4, acknowledged)
+
+    def test_failed_worker_shuts_down_the_bot_with_restart_exit_code(self):
+        with tempfile.TemporaryDirectory() as folder, patch('bot.ROOT', Path(folder)), \
+                patch('bot.load_settings', return_value=('test', 'secret', 60, 15, 15, 'off', {}, '')), \
+                patch.object(Monitor, 'run', side_effect=RuntimeError('worker failed')), \
+                patch('bot.receive') as receive_updates, self.assertLogs(level='ERROR') as logs:
+            receive_updates.side_effect = lambda *args, shutdown, **kwargs: self.assertTrue(shutdown.wait(3))
+            with self.assertRaises(SystemExit) as exit_status:
+                main()
+        self.assertEqual(exit_status.exception.code, 75)
+        self.assertTrue(any('Monitoring worker failed' in message for message in logs.output))
 
 
 class ClearChatTests(unittest.TestCase):
@@ -890,6 +1354,55 @@ class WatchNumberTests(unittest.TestCase):
 
 
 class WatchManagementTests(unittest.TestCase):
+    def test_watch_list_paginates_at_capacity_and_opens_status(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'test.db'
+            initialize(path)
+            secret = 'owner-secret-1234'
+            wake = threading.Event()
+            handle_command(path, 42, f'/start {secret}', secret, {}, wake)
+            long_name = '<&' * 60
+            selection = replace(SELECTION, date='2099-01-01', movie=long_name, theatre=long_name, row='R' * 16)
+            with database(path) as db:
+                db.executemany('INSERT INTO watches (chat, watch_number, selection, paused) VALUES (42, ?, ?, 1)',
+                               ((number, json.dumps(asdict(replace(selection, movie=f'{number} {long_name}'))))
+                                for number in range(1, 26)))
+            page = handle_command(path, 42, '/list', secret, {}, wake)
+            self.assertIn('Page 1 of 4', page.text)
+            self.assertLess(len(unescape(re.sub(r'<[^>]+>', '', page.text))), 4096)
+            more = next(button['callback_data'] for row in page.keyboard for button in row if 'More watches' in button['text'])
+            second, _, edit = handle_manage_callback(path, 42, more, {}, wake)
+            self.assertTrue(edit)
+            self.assertIn('Page 2 of 4', second.text)
+            status, _, edit = handle_manage_callback(path, 42, second.keyboard[0][0]['callback_data'], {}, wake)
+            self.assertTrue(edit)
+            self.assertIn('Watch #17 · Paused', status.text)
+
+    def test_health_shows_worker_cycles_and_queue_age_to_owner_only(self):
+        with tempfile.TemporaryDirectory() as folder, patch('bot.datetime', wraps=datetime) as clock:
+            path = Path(folder) / 'test.db'
+            initialize(path)
+            clock.now.return_value = NOW
+            monitor = Monitor(path, Mock(), {}, 60, threading.Event(), threading.Event())
+            monitor.last_monitor_cycle = NOW - timedelta(seconds=5)
+            monitor.last_delivery_cycle = NOW - timedelta(seconds=30)
+            secret, invite = 'owner-secret-1234', 'beta-secret-1234'
+
+            def command(chat, text):
+                return handle_command(path, chat, text, secret, {}, monitor.wake, invite_code=invite, monitor=monitor)
+
+            command(42, f'/start {secret}')
+            command(43, f'/start {invite}')
+            with database(path) as db:
+                db.execute('INSERT INTO watches (chat, watch_number, selection) VALUES (42, 1, ?)',
+                           (json.dumps(asdict(SELECTION)),))
+            save_result(path, 1, SELECTION, Availability('open', show='19:30'), NOW - timedelta(minutes=4))
+            status = command(42, '/health').text
+            self.assertIn('Monitoring cycle · 13 Dec 2026 · 09:59:55 IST', status)
+            self.assertIn('Delivery cycle · 13 Dec 2026 · 09:59:30 IST', status)
+            self.assertIn('1 pending · oldest 4 min', status)
+            self.assertEqual(command(43, '/health'), '')
+
     def test_beta_users_have_independent_watch_numbers_and_controls(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'test.db'
@@ -969,6 +1482,84 @@ class WatchManagementTests(unittest.TestCase):
 
 
 class WatchSetupTests(unittest.TestCase):
+    def test_guided_showtime_picker_uses_configured_feed_without_a_public_link(self):
+        with tempfile.TemporaryDirectory() as folder, patch('bot.district_theatre_directory', return_value=()), \
+                patch('bot.listing_directory', return_value=()), patch('bot.lookup_showtimes') as public, \
+                patch('bot.check_feed') as feed:
+            path = Path(folder) / 'test.db'
+            initialize(path)
+            telegram, wake = Mock(), threading.Event()
+            feed_config = {'district': ('https://example.com/feed', '')}
+            secret = 'owner-secret-1234'
+            chat = {'id': 42, 'type': 'private'}
+            feed.return_value = Availability('open', shows=(
+                ShowAvailability('one', '16:45', 'open'), ShowAvailability('two', '21:30', 'open'),
+            ))
+            for index, value in enumerate((f'/start {secret}', '/watch', 'District', 'Example', 'Hyderabad',
+                                           'Example Cinema', '2099-01-01', 'Skip'), 1):
+                handle_update(telegram, path, {'message': {'chat': chat, 'message_id': index, 'text': value}},
+                              secret, feed_config, wake)
+            feed.assert_called_once()
+            public.assert_not_called()
+            message = telegram.send.call_args.args[1]
+            labels = {button['text'] for row in message.keyboard for button in row}
+            self.assertTrue({'16:45', '21:30', 'Pick a time'}.issubset(labels))
+
+    def test_any_seat_button_saves_the_count_and_delivers_an_alert_for_either_platform(self):
+        for platform, url in (('district', DISTRICT_URL),
+                              ('bms', 'https://seats.movie/hyderabad/cinemas/example-cinema-exam')):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / 'test.db'
+                initialize(path)
+                wake, telegram = threading.Event(), Mock()
+                password = 'test-passphrase-1234'
+                settings = asdict(replace(SELECTION, date='2099-01-01', platform=platform, url=url, alert_mode='seats'))
+                settings.pop('row')
+                settings.pop('count')
+
+                def send(text):
+                    return handle_command(path, 42, text, password, {}, wake)
+
+                def callback(prompt, label):
+                    return next(button['callback_data'] for row in prompt.keyboard for button in row if button['text'] == label)
+
+                def tap(prompt, label):
+                    return handle_watch_callback(path, 42, callback(prompt, label), {}, wake)[0]
+
+                send(f'/start {password}')
+                with database(path) as db:
+                    db.execute('INSERT INTO watch_drafts (chat, nonce, answers) VALUES (?, ?, ?)',
+                               (42, '0123456789abcdef', json.dumps(settings)))
+                count = tap(send('/watch'), 'Any row, any seat')
+                self.assertIn('How many seats?', count.text)
+                review = send('2')
+                self.assertIn('Any row, any seat · 2 seats requested', review.text)
+                self.assertIn('Watch #1 saved', tap(review, 'Save watch').text)
+                with database(path) as db:
+                    saved = db.execute('SELECT id, selection FROM watches').fetchone()
+                selection = Selection(**json.loads(saved['selection']))
+                self.assertEqual((selection.row, selection.count), (ANY_ROW, 2))
+                save_result(path, saved['id'], selection, Availability('open', 'unavailable', '19:30'), NOW)
+                result = Availability('open', 'available', '19:30', ('F10', 'G10'))
+                save_result(path, saved['id'], selection, result, NOW + timedelta(minutes=1))
+                with patch('bot.datetime', wraps=datetime) as clock:
+                    clock.now.return_value = NOW + timedelta(minutes=1)
+                    Monitor(path, telegram, {}, 60, wake, threading.Event()).deliver()
+                telegram.send.assert_called_once()
+                alert = telegram.send.call_args.args[1].text
+                self.assertIn('<b>Seats available</b>', alert)
+                self.assertIn('<code>F10, G10</code>', alert)
+                status = send('/status 1')
+                self.assertIn('Any row, any seat', status.text)
+
+                options, _, _ = handle_manage_callback(path, 42, callback(status, 'Change seats'), {}, wake)
+                self.assertIn('Which seat row?', tap(options, 'Seat row').text)
+                self.assertIn('Watch #1 updated', tap(send('J'), 'Save watch').text)
+                options, _, _ = handle_manage_callback(path, 42, callback(send('/status 1'), 'Change seats'), {}, wake)
+                review = tap(tap(options, 'Seat row'), 'Any row, any seat')
+                self.assertIn('Any row, any seat · 2 seats requested', review.text)
+                self.assertIn('Watch #1 updated', tap(review, 'Save watch').text)
+
     def test_city_opens_theatre_picker_with_pages_or_manual_entry_for_both_providers(self):
         for platform in ('bms', 'district'):
             with self.subTest(platform=platform), tempfile.TemporaryDirectory() as folder, \
